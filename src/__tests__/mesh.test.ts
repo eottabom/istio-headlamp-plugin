@@ -36,7 +36,50 @@ describe('namespaceMeshState', () => {
   it('does not treat istio-system itself as enrolled', () => {
     expect(namespaceMeshState(asObj(ns('istio-system'))).mode).toBe('out-of-mesh');
   });
+
+  // The unrevisioned webhook and a `default` revision tag both select
+  // istio.io/rev=default, so it is a revision like any other (#30).
+  it.each(['default', 'canary', '1-30-1'])('reports sidecar for istio.io/rev=%s', rev => {
+    expect(namespaceMeshState(labelled({ 'istio.io/rev': rev }))).toEqual({
+      mode: 'sidecar',
+      reason: `namespace labelled istio.io/rev=${rev}`,
+      revision: rev,
+    });
+  });
+
+  it('lets istio-injection=disabled win over istio.io/rev', () => {
+    const state = namespaceMeshState(
+      labelled({ 'istio.io/rev': 'default', 'istio-injection': 'disabled' })
+    );
+    expect(state.mode).toBe('out-of-mesh');
+  });
+
+  it('names istio-injection=enabled as the reason when both labels are set', () => {
+    const state = namespaceMeshState(
+      labelled({ 'istio.io/rev': 'default', 'istio-injection': 'enabled' })
+    );
+    expect(state).toMatchObject({ mode: 'sidecar', revision: 'default' });
+    expect(state.reason).toContain('istio-injection=enabled');
+  });
+
+  it('keeps ambient ahead of istio.io/rev=default', () => {
+    const state = namespaceMeshState(
+      labelled({ 'istio.io/rev': 'default', 'istio.io/dataplane-mode': 'ambient' })
+    );
+    expect(state).toMatchObject({ mode: 'ambient', revision: 'default' });
+  });
+
+  it('flags a pod without a proxy in an istio.io/rev=default namespace as needing a restart', () => {
+    const plain = asObj({ metadata: { name: 'app', namespace: 'apps' }, spec: { containers: [] } });
+    const state = podMeshState(plain, labelled({ 'istio.io/rev': 'default' }));
+    expect(state.mode).toBe('out-of-mesh');
+    expect(state.reason).toContain('restart required');
+  });
 });
+
+function labelled(labels: Record<string, string>) {
+  return asObj({ metadata: { name: 'apps', labels } });
+}
 
 const pod = (match: string) => pods.find(p => p.metadata.name.includes(match));
 

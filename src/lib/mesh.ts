@@ -67,7 +67,10 @@ export function namespaceMeshState(ns: KubeObject | undefined | null): MeshState
   if (dataplane === 'none') {
     return { mode: 'out-of-mesh', reason: `namespace labelled ${DATAPLANE_MODE}=none` };
   }
-  if (injection === 'enabled' || (rev && rev !== 'default' && injection !== 'disabled')) {
+  // `default` is a revision tag like any other: the unrevisioned webhook and a
+  // `default` tag both select `istio.io/rev=default` (with no istio-injection
+  // label), so it is not "no revision".
+  if (injection === 'enabled' || (rev && injection !== 'disabled')) {
     return {
       mode: 'sidecar',
       reason:

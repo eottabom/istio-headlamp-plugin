@@ -41,7 +41,7 @@
   "devDependencies": {
     "@kinvolk/headlamp-plugin": "^0.14.0",
     "@types/js-yaml": "^4.0.9",
-    "@vitest/coverage-istanbul": "^3.2.4"
+    "@vitest/coverage-istanbul": "^5.1.2"
   },
   "author": "eottabom <snoopy12oyk@gmail.com>",
   "license": "Apache-2.0",

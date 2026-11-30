@@ -49,7 +49,7 @@ jobs:
 
       - name: Checkout bot scripts
         timeout-minutes: 3
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.repository_owner }}/engineering-log
           token: ${{ steps.bot.outputs.token }}
@@ -58,7 +58,7 @@ jobs:
           persist-credentials: false
 
       - name: Label pull request
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           github-token: ${{ steps.bot.outputs.token }}
           script: |

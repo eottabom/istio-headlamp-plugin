@@ -1,13 +1,14 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
-import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import { Link, SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Alert, Box, Chip, Typography } from '@mui/material';
-import { useMemo } from 'react';
+import { Fragment, useMemo } from 'react';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
-import { isIncomplete, ListState, listState } from '../lib/access';
+import { clusterScope, isIncomplete, ListState, listState } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
 import { USE_WAYPOINT, WAYPOINT_FOR } from '../lib/labels';
-import { resolveWaypoint } from '../lib/mesh';
+import { policiesByWaypoint, waypointCoverage, waypointKey } from '../lib/mesh';
 import { AuthorizationPolicy } from '../resources/security';
 import { WaypointSection, waypointsEmptyText } from './Overview';
 
@@ -45,12 +46,6 @@ function Coverage({
   );
 }
 
-interface Coverage {
-  waypointKey: string;
-  services: Array<{ name: string; namespace: string; source: string }>;
-  namespaces: string[];
-}
-
 /**
  * Waypoints and what they actually cover.
  *
@@ -58,8 +53,26 @@ interface Coverage {
  * to answer "what does this waypoint handle" is to scan Services and Namespaces
  * and resolve each one back. That reverse lookup is exactly what is tedious to
  * do with kubectl, so it belongs in the UI.
+ *
+ * Each selected cluster runs its own mesh, so each gets its own page: its own
+ * control plane, and list states that another cluster's 403 cannot change.
  */
 export function WaypointsPage() {
+  const clusters = K8s.useSelectedClusters();
+  if (clusters.length <= 1) return <ClusterWaypoints />;
+  return (
+    <>
+      {clusters.map(cluster => (
+        <Fragment key={cluster}>
+          <SectionHeader title={cluster} />
+          <ClusterWaypoints cluster={cluster} />
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function ClusterWaypoints({ cluster }: { cluster?: string }) {
   const {
     waypoints,
     ambientEnabled,
@@ -67,10 +80,11 @@ export function WaypointsPage() {
     dataPlaneForbiddenNamespaces,
     loading,
     gatewayListState,
-  } = useMeshStatus();
-  const nsQuery = K8s.ResourceClasses.Namespace.useList();
-  const svcQuery = K8s.ResourceClasses.Service.useList();
-  const apQuery = AuthorizationPolicy.useList();
+  } = useMeshStatus(cluster);
+  const scope = clusterScope(cluster);
+  const nsQuery = K8s.ResourceClasses.Namespace.useList(scope);
+  const svcQuery = K8s.ResourceClasses.Service.useList(scope);
+  const apQuery = AuthorizationPolicy.useList(scope);
   const [namespaces] = nsQuery;
   const [services] = svcQuery;
   const [policies] = apQuery;
@@ -82,49 +96,8 @@ export function WaypointsPage() {
     policies: listState(apQuery),
   };
 
-  const coverage = useMemo(() => {
-    const map = new Map<string, Coverage>();
-    const key = (ns?: string, name?: string) => `${ns ?? ''}/${name ?? ''}`;
-
-    const nsByName = new Map((namespaces ?? []).map(n => [n.metadata.name, n]));
-
-    (namespaces ?? []).forEach(ns => {
-      const binding = resolveWaypoint(ns as any, ns as any);
-      if (!binding.name || binding.disabled) return;
-      const k = key(binding.namespace ?? ns.metadata.name, binding.name);
-      const entry = map.get(k) ?? { waypointKey: k, services: [], namespaces: [] };
-      entry.namespaces.push(ns.metadata.name);
-      map.set(k, entry);
-    });
-
-    (services ?? []).forEach(svc => {
-      const ns = nsByName.get(svc.metadata.namespace ?? '') ?? null;
-      const binding = resolveWaypoint(svc as any, ns as any);
-      if (!binding.name || binding.disabled || binding.source !== 'object') return;
-      const k = key(binding.namespace ?? svc.metadata.namespace, binding.name);
-      const entry = map.get(k) ?? { waypointKey: k, services: [], namespaces: [] };
-      entry.services.push({
-        name: svc.metadata.name,
-        namespace: svc.metadata.namespace ?? '',
-        source: binding.source,
-      });
-      map.set(k, entry);
-    });
-
-    return map;
-  }, [namespaces, services]);
-
-  const policiesByWaypoint = useMemo(() => {
-    const map = new Map<string, AuthorizationPolicy[]>();
-    (policies ?? []).forEach(p => {
-      p.targetRefs.forEach(ref => {
-        if (ref.kind !== 'Gateway' || !ref.name) return;
-        const k = `${ref.namespace ?? p.metadata.namespace}/${ref.name}`;
-        map.set(k, [...(map.get(k) ?? []), p]);
-      });
-    });
-    return map;
-  }, [policies]);
+  const coverage = useMemo(() => waypointCoverage(namespaces, services), [namespaces, services]);
+  const policiesFor = useMemo(() => policiesByWaypoint(policies), [policies]);
 
   if (loading || ztunnelUnknown) {
     return (
@@ -152,13 +125,15 @@ export function WaypointsPage() {
   }
 
   const rows = waypoints.map(w => {
-    const k = `${w.metadata.namespace}/${w.metadata.name}`;
+    const k = waypointKey(w.cluster, w.metadata.namespace, w.metadata.name);
     return {
       waypoint: w,
-      coverage: coverage.get(k) ?? { waypointKey: k, services: [], namespaces: [] },
-      policies: policiesByWaypoint.get(k) ?? [],
+      coverage: coverage.get(k) ?? { services: [], namespaces: [] },
+      policies: policiesFor.get(k) ?? [],
     };
   });
+
+  const label = (w: KubeObject) => `${w.metadata.namespace}/${w.metadata.name}`;
 
   // Only a waypoint whose enrolments could all be read can be called orphaned.
   const orphaned =
@@ -177,12 +152,8 @@ export function WaypointsPage() {
           <Alert severity="warning">
             {orphaned.length} waypoint{orphaned.length === 1 ? ' is' : 's are'} deployed but nothing
             is enrolled with {orphaned.length === 1 ? 'it' : 'them'}:{' '}
-            <Mono>
-              {orphaned
-                .map(r => `${r.waypoint.metadata.namespace}/${r.waypoint.metadata.name}`)
-                .join(', ')}
-            </Mono>
-            . Label a namespace or Service with <Mono>{USE_WAYPOINT}</Mono> to route through it.
+            <Mono>{orphaned.map(r => label(r.waypoint)).join(', ')}</Mono>. Label a namespace or
+            Service with <Mono>{USE_WAYPOINT}</Mono> to route through it.
           </Alert>
         </Box>
       )}
@@ -206,8 +177,9 @@ export function WaypointsPage() {
                     name: r.waypoint.metadata.name,
                     namespace: r.waypoint.metadata.namespace,
                   }}
+                  activeCluster={r.waypoint.cluster}
                 >
-                  {r.waypoint.metadata.namespace}/{r.waypoint.metadata.name}
+                  {label(r.waypoint)}
                 </Link>
               ),
             },

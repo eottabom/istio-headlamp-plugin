@@ -1,5 +1,12 @@
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
-import { injectionCheck, InjectorState } from './injectionParse';
+import {
+  injectionCheck,
+  InjectorState,
+  rejectedPods,
+  rejectsPods,
+  selectingInjectors,
+  stoppedInjectorEffect,
+} from './injectionParse';
 import {
   AMBIENT_REDIRECTION,
   APP_NAME,
@@ -37,6 +44,17 @@ export interface MeshState {
    * selects the namespace: the revision its label names is not installed.
    */
   injectorMissing?: boolean;
+  /**
+   * The labels ask for injection and an injector selects the namespace, but
+   * every istiod behind it is scaled to zero. Lists those istiods,
+   * `namespace/name`; `injectorEffect` says what happens to new pods.
+   */
+  injectorStopped?: string[];
+  /**
+   * With `injectorStopped`, what happens to new pods, as a clause: which ones
+   * are rejected, or that they start without a sidecar.
+   */
+  injectorEffect?: string;
   /**
    * The namespace also carries `dataplane-mode=ambient`, ignored for new pods
    * because they get a sidecar. Pods without one are still in ambient.
@@ -131,6 +149,34 @@ export function namespaceMeshState(
         revision: rev,
         injectorMissing: true,
       };
+    case 'stopped':
+    case 'skipped': {
+      // Existing pods keep their sidecars, so the namespace is still sidecar.
+      const selecting = selectingInjectors(labels, ns.cluster, injectors);
+      const rejecting = selecting.filter(rejectsPods);
+      const stopped = [
+        ...new Set(
+          (rejecting.length ? rejecting : selecting).flatMap(
+            injector => injector.stoppedIstiods ?? []
+          )
+        ),
+      ].sort();
+      const effect = rejecting.length
+        ? rejectedPodsClause(rejectedPods(rejecting))
+        : 'new pods start without a sidecar, as its webhook ignores the failure (failurePolicy: Ignore)';
+      return {
+        mode: 'sidecar',
+        reason: `${reason}, but the sidecar injector's ${
+          stopped.length === 1 ? 'istiod' : 'istiods'
+        } (${stopped.join(', ')}) ${
+          stopped.length === 1 ? 'is' : 'are'
+        } scaled to zero, so ${effect}`,
+        revision: rev,
+        injectorStopped: stopped,
+        injectorEffect: effect,
+        ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
+      };
+    }
     case 'unverified':
       return {
         mode: 'sidecar',
@@ -139,13 +185,56 @@ export function namespaceMeshState(
         injectorUnverified: true,
         ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
       };
-    default:
+    default: {
+      // Whether an istiod runs behind a selecting injector could not be read
+      // for its cluster and namespace, so it may be one that rejects pods.
+      const unchecked = selectingInjectors(labels, ns.cluster, injectors).some(
+        injector => injector.serving === 'unreadable'
+      );
       return {
         mode: 'sidecar',
-        reason,
+        reason: unchecked
+          ? `${reason} (whether the sidecar injector's istiod runs could not be checked)`
+          : reason,
         revision: rev,
         ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
       };
+    }
+  }
+}
+
+/**
+ * The clause for the Pods stopped injectors reject: the chart's skip Pods
+ * labelled `sidecar.istio.io/inject=false`, and others name the Pods by
+ * their `objectSelector`.
+ */
+function rejectedPodsClause(pods: string): string {
+  if (pods === 'all') return 'new pods are rejected';
+  if (pods === 'not-opted-out') {
+    return `new pods are rejected unless labelled ${SIDECAR_INJECT_ANNOTATION}=false`;
+  }
+  return `new pods matching its object selector (${pods}) are rejected`;
+}
+
+/**
+ * What a restart does to a pod without a sidecar, when a stopped injector
+ * decides it, from the pod's own labels: the webhooks' `objectSelector`
+ * reads them, so this can differ from the namespace's verdict.
+ */
+function stoppedRestart(
+  pod: KubeObject,
+  namespace: KubeObject | null | undefined,
+  injectors: InjectorState | null | undefined
+): string | undefined {
+  switch (
+    stoppedInjectorEffect(labelsOf(namespace), labelsOf(pod), namespace?.cluster, injectors)
+  ) {
+    case 'rejected':
+      return "a restarted pod would be rejected while the sidecar injector's istiod is scaled to zero";
+    case 'uninjected':
+      return "a restarted pod would start without a sidecar while the sidecar injector's istiod is scaled to zero";
+    default:
+      return undefined;
   }
 }
 
@@ -225,12 +314,13 @@ export function podMeshState(
   // without is eligible for ambient, even though new pods in the namespace get
   // a sidecar. The labels say the same with no ztunnel installed, so the pod
   // counts as ambient only once Istio has marked it enrolled.
+  const stoppedRestartReason = stoppedRestart(pod, namespace, injectors);
   if (nsState.ambientIgnored) {
     const restart = injectionOptedOut(labels, annotations)
       ? `it opts out of injection (${SIDECAR_INJECT_ANNOTATION}=false)`
       : nsState.injectorUnverified
       ? 'a restart injects a sidecar, which takes precedence, only if a sidecar injector selects the namespace (not verified)'
-      : 'a restart would inject a sidecar, which takes precedence';
+      : stoppedRestartReason ?? 'a restart would inject a sidecar, which takes precedence';
     const start = `namespace labelled ${DATAPLANE_MODE}=ambient and this pod has no sidecar`;
     return annotations[AMBIENT_REDIRECTION] === 'enabled'
       ? {
@@ -255,6 +345,8 @@ export function podMeshState(
       mode: 'out-of-mesh',
       reason: nsState.injectorUnverified
         ? 'namespace labels ask for injection but this pod has no sidecar (restart required? sidecar injector not verified)'
+        : stoppedRestartReason
+        ? `namespace enables injection but this pod has no sidecar, and ${stoppedRestartReason}`
         : 'namespace enables injection but this pod has no sidecar (restart required?)',
     };
   }

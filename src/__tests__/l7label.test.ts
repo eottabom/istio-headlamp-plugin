@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { l7Requirements } from '../lib/analyze';
 import { L7Coverage, L7Inputs, resolveL7Coverage } from '../lib/l7decision';
 import { ambientPodsNote, enforcementLabel, sidecarSummary } from '../lib/l7label';
-import { unreadable, withDefaultTag } from './injectorFixtures';
+import { unreadable, withDefaultTag, withStoppedRevision } from './injectorFixtures';
 
 const L7 = ['rules[0].to[0].operation.paths'];
 
@@ -140,9 +140,30 @@ describe('from the cluster state to the chip', () => {
       'L7 — sidecars, not verified'
     );
   });
+
+  // No pod here has a sidecar to enforce it, and the ones that do get no
+  // configuration from an istiod scaled to zero.
+  it('does not call sidecars enforcing when the injector’s istiod is scaled to zero', () => {
+    const stopped: L7Inputs = {
+      ...inputs(withStoppedRevision),
+      namespaces: [{ metadata: { name: 'legacy', labels: { 'istio.io/rev': '1-29' } } }],
+    };
+    const coverage = resolveL7Coverage(policy, stopped);
+    expect(coverage).toMatchObject({ state: 'sidecar', injectorStopped: true });
+    expect(enforcementLabel(coverage)).toEqual({
+      label: 'L7 — sidecars, injector stopped',
+      color: 'warning',
+    });
+  });
 });
 
 describe('sidecarSummary', () => {
+  it('opens with the doubt when the injector’s istiod is scaled to zero', () => {
+    expect(sidecarSummary({ state: 'sidecar', requirements: L7, injectorStopped: true })).toMatch(
+      /^Sidecar enforcement is not confirmed: the sidecar injector .* scaled to zero/
+    );
+  });
+
   // It used to assert enforcement first and add the caveat after it.
   it('opens with the doubt when the injectors could not be read', () => {
     expect(

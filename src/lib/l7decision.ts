@@ -60,6 +60,13 @@ export type L7Coverage =
       ambientUnconfirmed?: boolean;
       /** The injector webhooks could not be read to confirm the sidecars. */
       injectorUnverified?: boolean;
+      /**
+       * The injector that selects the namespace calls an istiod scaled to
+       * zero: new pods are rejected or start without a sidecar, and the
+       * sidecars connected to it get no configuration updates, this policy
+       * included.
+       */
+      injectorStopped?: boolean;
       /** The policy's action, which decides what happens to those ambient pods. */
       action?: string;
       /**
@@ -348,6 +355,7 @@ function selectorCoverage(
         ...(ambientPossible ? { ambientPods: true } : {}),
         ...(ambientPossible && inputs.ambientUnknown ? { ambientUnconfirmed: true } : {}),
         ...(dataPlane.injectorUnverified ? { injectorUnverified: true } : {}),
+        ...(dataPlane.injectorStopped ? { injectorStopped: true } : {}),
       };
     }
     case 'ambient':

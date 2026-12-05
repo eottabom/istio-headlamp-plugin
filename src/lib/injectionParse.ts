@@ -8,6 +8,8 @@
  * The webhooks' own namespace selectors are the authority.
  */
 
+import { isRunningIstiod } from './controlPlaneParse';
+
 export interface LabelSelectorRequirement {
   key: string;
   operator: string;
@@ -65,7 +67,37 @@ export interface NamespaceInjector {
   configuration: string;
   webhook: string;
   namespaceSelector?: LabelSelector | null;
+  /**
+   * Which Pods the webhook is called for. The chart's skips Pods labelled
+   * `sidecar.istio.io/inject=false` (`OPT_OUT_SELECTOR`); absent calls it for every Pod.
+   */
+  objectSelector?: LabelSelector | null;
+  /** The Service the API server calls (`clientConfig.service`); absent for a `url` webhook. */
+  service?: { namespace: string; name: string };
+  /** `Fail` (the default) rejects the Pod when the call fails; `Ignore` skips the webhook. */
+  failurePolicy?: string;
+  /** Whether a running istiod is behind `service`; see `injectorsWithBackends`. */
+  serving?: InjectorServing;
+  /** The istiod Deployments behind `service`, `namespace/name`, when every one is scaled to zero. */
+  stoppedIstiods?: string[];
 }
+
+/**
+ * - `served`: a running istiod (`isRunningIstiod`), or a ready endpoint, is
+ *   behind the Service.
+ * - `stopped`: every istiod Deployment behind it is scaled to zero and the
+ *   Service has no endpoint left, so the call fails.
+ * - `unknown`: cannot be told from what is installed (a `url` webhook, a
+ *   Service without a selector or istiod Deployment, endpoints none of which
+ *   is ready), and the verdict stays as the selectors give it.
+ * - `pending`: a list it needs has not answered yet.
+ * - `unreadable`: a list it needs failed for the Service's cluster and
+ *   namespace, usually 403.
+ */
+export type InjectorServing = 'served' | 'stopped' | 'unknown' | 'pending' | 'unreadable';
+
+/** The `objectSelector` the istiod chart gives its namespace injectors. */
+const OPT_OUT_KEY = 'sidecar.istio.io/inject';
 
 export function namespaceInjectors(
   configurations: { cluster?: string; jsonData?: any }[] | null | undefined
@@ -73,13 +105,128 @@ export function namespaceInjectors(
   return (configurations ?? []).flatMap(configuration =>
     ((configuration.jsonData?.webhooks ?? []) as any[])
       .filter(webhook => NAMESPACE_INJECTOR.test(webhook?.name ?? ''))
-      .map(webhook => ({
-        cluster: configuration.cluster,
-        configuration: configuration.jsonData?.metadata?.name ?? '',
-        webhook: webhook.name,
-        namespaceSelector: webhook.namespaceSelector,
-      }))
+      .map(webhook => {
+        const service = webhook.clientConfig?.service;
+        return {
+          cluster: configuration.cluster,
+          configuration: configuration.jsonData?.metadata?.name ?? '',
+          webhook: webhook.name,
+          namespaceSelector: webhook.namespaceSelector,
+          ...(webhook.objectSelector ? { objectSelector: webhook.objectSelector } : {}),
+          ...(service?.namespace && service?.name
+            ? { service: { namespace: service.namespace, name: service.name } }
+            : {}),
+          ...(webhook.failurePolicy ? { failurePolicy: webhook.failurePolicy } : {}),
+        };
+      })
   );
+}
+
+interface BackendObject {
+  cluster?: string;
+  metadata: { name: string; namespace?: string; labels?: Record<string, string> };
+  jsonData?: any;
+}
+
+/**
+ * A list read from the injectors' Service namespaces: `null` until it
+ * answers, then what came back and the scopes (cluster, namespace) that
+ * failed. A failure without a scope covers every one.
+ */
+export type BackendList = {
+  items: BackendObject[];
+  failures: { cluster?: string; namespace?: string }[];
+} | null;
+
+/** The label EndpointSlices carry for the Service they belong to. */
+const SERVICE_NAME_LABEL = 'kubernetes.io/service-name';
+
+/**
+ * Marks each injector with whether a running istiod is behind its Service
+ * (`serving`). The istiod chart's Service selects istiod Pods by label
+ * (`istio: pilot`, or `istio.io/rev` for a revision), so the Deployments
+ * whose Pod template matches the Service's selector are the ones behind it.
+ * Other Pods can carry the same labels, so the Service's EndpointSlices
+ * have the last word: `stopped` only when there are such Deployments, every
+ * one is scaled to zero with no Pods left, and no endpoint is left either.
+ * Each injector is judged from its own cluster and namespace, so a list
+ * that failed elsewhere does not hide the answer.
+ */
+export function injectorsWithBackends(
+  injectors: NamespaceInjector[],
+  services: BackendList,
+  deployments: BackendList,
+  endpointSlices: BackendList
+): NamespaceInjector[] {
+  return injectors.map(injector => {
+    const { service } = injector;
+    if (!service) return { ...injector, serving: 'unknown' };
+    const here = (o: BackendObject) =>
+      o.cluster === injector.cluster && o.metadata.namespace === service.namespace;
+    // `pending` or `unreadable` when the list cannot answer for this Service.
+    const unanswered = (list: BackendList): InjectorServing | undefined => {
+      if (!list) return 'pending';
+      const failed = list.failures.some(
+        f =>
+          (!f.cluster || f.cluster === injector.cluster) &&
+          (!f.namespace || f.namespace === service.namespace)
+      );
+      return failed ? 'unreadable' : undefined;
+    };
+    const judged = (serving: InjectorServing): NamespaceInjector => ({ ...injector, serving });
+
+    const servicesUnanswered = unanswered(services);
+    if (servicesUnanswered) return judged(servicesUnanswered);
+    const svc = services!.items.find(s => here(s) && s.metadata.name === service.name);
+    const selector: Record<string, string> | undefined = svc?.jsonData?.spec?.selector;
+    if (!selector || Object.keys(selector).length === 0) return judged('unknown');
+
+    const deploymentsUnanswered = unanswered(deployments);
+    if (deploymentsUnanswered) return judged(deploymentsUnanswered);
+    const behind = deployments!.items.filter(
+      d =>
+        here(d) &&
+        selectorMatches({ matchLabels: selector }, d.jsonData?.spec?.template?.metadata?.labels)
+    );
+    if (behind.length === 0) return judged('unknown');
+    if (behind.some(isRunningIstiod)) return judged('served');
+
+    const slicesUnanswered = unanswered(endpointSlices);
+    if (slicesUnanswered) return judged(slicesUnanswered);
+    const endpoints = endpointSlices!.items
+      .filter(s => here(s) && s.metadata.labels?.[SERVICE_NAME_LABEL] === service.name)
+      .flatMap(s => (s.jsonData?.endpoints ?? []) as { conditions?: { ready?: boolean } }[]);
+    // A Pod outside these Deployments answers the call. Endpoints that are
+    // all unready may still become ready, so neither way is claimed.
+    if (endpoints.some(e => e?.conditions?.ready !== false)) return judged('served');
+    if (endpoints.length > 0) return judged('unknown');
+    return {
+      ...injector,
+      serving: 'stopped',
+      stoppedIstiods: behind.map(d => `${service.namespace}/${d.metadata.name}`).sort(),
+    };
+  });
+}
+
+/**
+ * The failed scopes of a `useList()` result, from its errors, which Headlamp
+ * tags with the cluster and namespace they came from.
+ */
+export function backendFailures(errors: unknown[]): { cluster?: string; namespace?: string }[] {
+  return (errors.filter(Boolean) as { cluster?: string; namespace?: string }[]).map(error => ({
+    ...(error.cluster ? { cluster: error.cluster } : {}),
+    ...(error.namespace ? { namespace: error.namespace } : {}),
+  }));
+}
+
+/**
+ * The namespaces the injectors' Services live in, sorted: where the Services
+ * and Deployments behind them are listed.
+ */
+export function injectorServiceNamespaces(injectors: NamespaceInjector[]): string[] {
+  return [
+    ...new Set(injectors.map(injector => injector.service?.namespace ?? '').filter(Boolean)),
+  ].sort();
 }
 
 export interface InjectorState {
@@ -113,19 +260,136 @@ export function failedClusters(errors: unknown[]): { clusters: string[]; unattri
  * - `selected` / `not-selected`: an injector does or does not select the
  *   labels. A list that answered with no Istio injector at all is
  *   `not-selected`: nothing there will inject.
+ * - `stopped`: an injector that selects the labels has only istiods scaled to
+ *   zero behind it and fails closed (`failurePolicy: Fail`), so the API
+ *   server rejects the new Pods it is called for. The API server calls every
+ *   webhook that selects the namespace, so one such injector is enough.
+ * - `skipped`: every injector that selects the labels is stopped and fails
+ *   open (`failurePolicy: Ignore`), so new Pods start without a sidecar.
  */
-export type InjectionCheck = 'unchecked' | 'unverified' | 'selected' | 'not-selected';
+export type InjectionCheck =
+  | 'unchecked'
+  | 'unverified'
+  | 'selected'
+  | 'not-selected'
+  | 'stopped'
+  | 'skipped';
 
+/** The injectors of this cluster that select the labels. */
+export function selectingInjectors(
+  labels: Record<string, string> | null | undefined,
+  cluster: string | undefined,
+  state: InjectorState | null | undefined
+): NamespaceInjector[] {
+  return (state?.injectors ?? []).filter(
+    injector => injector.cluster === cluster && selectorMatches(injector.namespaceSelector, labels)
+  );
+}
+
+/** A selecting injector whose call fails and rejects the Pods it is called for. */
+export function rejectsPods(injector: NamespaceInjector): boolean {
+  return injector.serving === 'stopped' && injector.failurePolicy !== 'Ignore';
+}
+
+/**
+ * Which new Pods the rejecting injectors are called for, from their
+ * `objectSelector`: `all`, `not-opted-out` (the chart's: all but Pods
+ * labelled `sidecar.istio.io/inject=false`), or otherwise the selectors as
+ * `kubectl` writes them.
+ */
+export function rejectedPods(injectors: NamespaceInjector[]): string {
+  const selectors = injectors.map(injector => injector.objectSelector);
+  if (selectors.some(isEmptySelector)) return 'all';
+  if (selectors.every(isOptOutSelector)) return 'not-opted-out';
+  return selectors
+    .filter(selector => !isOptOutSelector(selector))
+    .map(selector => selectorText(selector!))
+    .join('; ');
+}
+
+function isEmptySelector(selector: LabelSelector | null | undefined): boolean {
+  return (
+    !selector ||
+    (Object.keys(selector.matchLabels ?? {}).length === 0 &&
+      (selector.matchExpressions ?? []).length === 0)
+  );
+}
+
+/** The chart's: every Pod but those labelled `sidecar.istio.io/inject=false`. */
+function isOptOutSelector(selector: LabelSelector | null | undefined): boolean {
+  const expressions = selector?.matchExpressions ?? [];
+  return (
+    Object.keys(selector?.matchLabels ?? {}).length === 0 &&
+    expressions.length === 1 &&
+    expressions[0].key === OPT_OUT_KEY &&
+    expressions[0].operator === 'NotIn' &&
+    (expressions[0].values ?? []).length === 1 &&
+    expressions[0].values![0] === 'false'
+  );
+}
+
+/** A label selector as `kubectl` writes it: `a=b, c in (d,e), !f`. */
+export function selectorText(selector: LabelSelector): string {
+  return [
+    ...Object.entries(selector.matchLabels ?? {}).map(([key, value]) => `${key}=${value}`),
+    ...(selector.matchExpressions ?? []).map(({ key, operator, values = [] }) => {
+      switch (operator) {
+        case 'In':
+          return `${key} in (${values.join(',')})`;
+        case 'NotIn':
+          return `${key} notin (${values.join(',')})`;
+        case 'Exists':
+          return key;
+        case 'DoesNotExist':
+          return `!${key}`;
+        default:
+          return `${key} ${operator} (${values.join(',')})`;
+      }
+    }),
+  ].join(', ');
+}
+
+/**
+ * What the selecting injectors would do to a new Pod with these labels,
+ * when a stopped one decides it: `rejected` when a stopped injector that
+ * fails closed is called for it, `uninjected` when every injector called
+ * for it is stopped and fails open. Undefined otherwise, including when no
+ * injector is called for it at all.
+ */
+export function stoppedInjectorEffect(
+  namespaceLabels: Record<string, string> | null | undefined,
+  podLabels: Record<string, string> | null | undefined,
+  cluster: string | undefined,
+  state: InjectorState | null | undefined
+): 'rejected' | 'uninjected' | undefined {
+  if (!state || state.loading) return undefined;
+  const called = selectingInjectors(namespaceLabels, cluster, state).filter(injector =>
+    selectorMatches(injector.objectSelector, podLabels)
+  );
+  if (called.some(rejectsPods)) return 'rejected';
+  if (called.length > 0 && called.every(injector => injector.serving === 'stopped')) {
+    return 'uninjected';
+  }
+  return undefined;
+}
+
+/**
+ * The namespace's verdict, for new Pods in general: the injectors'
+ * `objectSelector` is not applied, since it depends on each Pod's labels;
+ * `rejectedPods` says which Pods a `stopped` verdict holds for.
+ */
 export function injectionCheck(
   labels: Record<string, string> | null | undefined,
   cluster: string | undefined,
   state: InjectorState | null | undefined
 ): InjectionCheck {
   if (!state || state.loading) return 'unchecked';
-  const here = state.injectors.filter(injector => injector.cluster === cluster);
-  if (here.some(injector => selectorMatches(injector.namespaceSelector, labels))) {
-    return 'selected';
+  const selecting = selectingInjectors(labels, cluster, state);
+  if (selecting.some(rejectsPods)) return 'stopped';
+  if (selecting.length > 0 && selecting.every(injector => injector.serving === 'stopped')) {
+    return 'skipped';
   }
+  if (selecting.length > 0) return 'selected';
   const failed =
     state.unreadable || (cluster !== undefined && state.unreadableClusters?.includes(cluster));
   return failed ? 'unverified' : 'not-selected';

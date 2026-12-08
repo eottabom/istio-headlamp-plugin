@@ -259,6 +259,9 @@ authorization policies and waypoint:
 **Istio → Traffic Map** draws the traffic between workloads, with or without mTLS,
 from Istio's standard metrics: those of the selected namespaces, or of the whole
 cluster when none is selected. It works for ambient and sidecar workloads.
+An edge is drawn as mTLS, as No mTLS, or as mTLS not reported when only the
+calling side reports the flow (leaving the mesh, to a waypoint or to another
+cluster), as Istio does not say there whether the connection used mTLS.
 
 It reads a Prometheus-compatible service (Prometheus, Thanos Query,
 VictoriaMetrics) that scrapes Istio, through the API server's service proxy. For

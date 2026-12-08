@@ -37,14 +37,15 @@ import {
 } from '../lib/trafficGraph';
 import { formatRate, isOutside, OUTSIDE_IN } from '../lib/trafficParse';
 import { useCoveredList } from '../lib/useReadScope';
-import { edgeStyle } from './elements';
+import { EDGE_TEXT, edgeStyle } from './elements';
 
 /** Kubernetes workloads of the selected namespaces, by `ns/name`. */
 export type Workloads = Map<string, any>;
 
-const SECURITY: Record<EdgeKind, string> = { mtls: 'mTLS', 'no-mtls': 'No mTLS' };
-
-/** A chip in the colour of the map's edges, so it reads the same in light and dark. */
+/**
+ * A chip in the colour of the map's edges, so it reads the same in light and dark, and
+ * dotted like their edges for flows whose mTLS is not reported.
+ */
 function SecurityChip({ kind }: { kind: EdgeKind }) {
   const theme = useTheme();
   const { color } = edgeStyle(kind, theme);
@@ -52,8 +53,12 @@ function SecurityChip({ kind }: { kind: EdgeKind }) {
     <Chip
       size="small"
       variant="outlined"
-      label={SECURITY[kind]}
-      sx={{ borderColor: color, color: kind === 'mtls' ? 'text.primary' : color }}
+      label={EDGE_TEXT[kind]}
+      sx={{
+        borderColor: color,
+        borderStyle: kind === 'unknown' ? 'dotted' : 'solid',
+        color: kind === 'no-mtls' ? color : 'text.primary',
+      }}
     />
   );
 }
@@ -140,8 +145,10 @@ function PeerTable(props: {
   onLocate?: (peer: string) => void;
 }) {
   const { title, rows, workloads, onLocate } = props;
+  // Under the width of Peer, Security and Rate on one line, as on a phone, the chip goes
+  // under the peer's name, so the name keeps the width of the Security column.
   return (
-    <Box mt={title ? 3 : 2}>
+    <Box mt={title ? 3 : 2} sx={{ containerType: 'inline-size' }}>
       {title && (
         <Typography variant="h5" gutterBottom>
           {title}
@@ -150,11 +157,19 @@ function PeerTable(props: {
       {rows.length === 0 ? (
         <Typography sx={{ opacity: 0.8 }}>None</Typography>
       ) : (
-        <Table size="small">
+        <Table
+          size="small"
+          sx={{
+            '@container (max-width: 419px)': {
+              '& .security': { display: 'none' },
+              '& .security-below': { display: 'block' },
+            },
+          }}
+        >
           <TableHead>
             <TableRow>
               <TableCell>Peer</TableCell>
-              <TableCell>Security</TableCell>
+              <TableCell className="security">Security</TableCell>
               <TableCell align="right">Rate</TableCell>
             </TableRow>
           </TableHead>
@@ -177,8 +192,11 @@ function PeerTable(props: {
                       </IconButton>
                     )}
                   </Box>
+                  <Box className="security-below" sx={{ display: 'none', mt: 0.5 }}>
+                    <SecurityChip kind={r.kind} />
+                  </Box>
                 </TableCell>
-                <TableCell>
+                <TableCell className="security">
                   <SecurityChip kind={r.kind} />
                 </TableCell>
                 <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
@@ -366,8 +384,17 @@ export function NodeDetails(props: {
       {fold ? (
         <PeerTable title="Peers" rows={traffic[fold.side]} workloads={workloads} />
       ) : (
-        // In and Out side by side when there is room, each with its 24 h and its peers.
-        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 3, mt: 3 }}>
+        // In and Out side by side when each gets the width of its peer table (Peer,
+        // Security and Rate on one line), one above the other otherwise, each with its
+        // 24 h and its peers.
+        <Box
+          sx={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))',
+            columnGap: 3,
+            mt: 3,
+          }}
+        >
           {(['in', 'out'] as const).map(dir => (
             <Box key={dir} sx={{ minWidth: 0 }}>
               <Typography variant="h5" gutterBottom>

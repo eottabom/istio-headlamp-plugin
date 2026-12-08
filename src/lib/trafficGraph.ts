@@ -318,7 +318,7 @@ export interface NodeTraffic {
 
 /** Bytes per second of each security in `rows`: a column of the panel, or an edge. */
 export function bySecurity(rows: { kind: EdgeKind; rate: number }[]): Record<EdgeKind, number> {
-  const rates: Record<EdgeKind, number> = { mtls: 0, 'no-mtls': 0 };
+  const rates: Record<EdgeKind, number> = { mtls: 0, 'no-mtls': 0, unknown: 0 };
   for (const r of rows) rates[r.kind] += r.rate;
   return rates;
 }

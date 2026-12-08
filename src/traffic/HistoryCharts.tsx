@@ -1,8 +1,8 @@
 /**
  * The last 24 h of a Traffic Map node, in the side panel: one chart for In and one for
- * Out, each at the top of its column (one chart for an edge), with a line for mTLS and one for the rest, styled
- * like the map's edges. A time Prometheus has nothing for is left as a gap. The last
- * point, with a dot, is the map's rate at the time it was read.
+ * Out, each at the top of its column (one chart for an edge), with a line for each edge
+ * kind, styled like the map's edges. A time Prometheus has nothing for is left as a gap.
+ * The last point, with a dot, is the map's rate at the time it was read.
  */
 import { Box, Typography } from '@mui/material';
 import { useTheme } from '@mui/material/styles';
@@ -16,8 +16,8 @@ import {
   YAxis,
 } from 'recharts';
 import { EdgeKind } from '../lib/trafficGraph';
-import { formatRate, HistoryPoint, withNow } from '../lib/trafficParse';
-import { edgeStyle } from './elements';
+import { formatRate, HistoryPoint, Security, withNow } from '../lib/trafficParse';
+import { EDGE_KINDS, EDGE_TEXT, edgeStyle } from './elements';
 import { TrafficHistory } from './useTrafficHistory';
 
 const time = (t: number) =>
@@ -43,13 +43,20 @@ const lastDot = (count: number, color: string) => (p: any) =>
     <g key={p.key} />
   );
 
+/** How the empty chart names the kinds shown, when they are not all of them. */
+const QUIET: Record<EdgeKind, string> = {
+  mtls: 'with mTLS',
+  'no-mtls': 'without mTLS',
+  unknown: 'with mTLS not reported',
+};
+
 function Chart(props: { title: string; points: HistoryPoint[]; kinds: Set<EdgeKind> }) {
   const { title, points, kinds } = props;
   const theme = useTheme();
-  const mtls = edgeStyle('mtls', theme);
-  const plain = edgeStyle('no-mtls', theme);
-  if (points.every(p => ![...kinds].some(k => p[k]))) {
-    const which = kinds.size === 1 ? (kinds.has('mtls') ? ' with mTLS' : ' without mTLS') : '';
+  const shown = EDGE_KINDS.filter(k => kinds.has(k));
+  if (points.every(p => !shown.some(k => p[k]))) {
+    const some = shown.length && shown.length < EDGE_KINDS.length;
+    const which = some ? ` ${shown.map(k => QUIET[k]).join(' or ')}` : '';
     const quiet = `No traffic${which} in the last 24 h.`;
     return (
       <Typography variant="body2" sx={{ opacity: 0.8 }}>
@@ -79,7 +86,7 @@ function Chart(props: { title: string; points: HistoryPoint[]; kinds: Set<EdgeKi
             labelFormatter={t => time(Number(t))}
             formatter={(v: number | null, name: string) => [
               v === null ? 'no data' : formatRate(v),
-              name === 'mtls' ? 'mTLS' : 'No mTLS',
+              EDGE_TEXT[name as EdgeKind] ?? name,
             ]}
             contentStyle={{
               background: theme.palette.background.paper,
@@ -87,25 +94,21 @@ function Chart(props: { title: string; points: HistoryPoint[]; kinds: Set<EdgeKi
               fontSize: 12,
             }}
           />
-          {kinds.has('mtls') && (
-            <Line
-              dataKey="mtls"
-              stroke={mtls.color}
-              strokeWidth={1.5}
-              dot={lastDot(points.length, mtls.color)}
-              isAnimationActive={false}
-            />
-          )}
-          {kinds.has('no-mtls') && (
-            <Line
-              dataKey="no-mtls"
-              stroke={plain.color}
-              strokeDasharray={plain.dash}
-              strokeWidth={1.5}
-              dot={lastDot(points.length, plain.color)}
-              isAnimationActive={false}
-            />
-          )}
+          {shown.map(k => {
+            const look = edgeStyle(k, theme);
+            return (
+              <Line
+                key={k}
+                dataKey={k}
+                stroke={look.color}
+                strokeDasharray={look.dash}
+                strokeLinecap="round"
+                strokeWidth={1.5}
+                dot={lastDot(points.length, look.color)}
+                isAnimationActive={false}
+              />
+            );
+          })}
         </LineChart>
       </ResponsiveContainer>
     </Box>
@@ -122,7 +125,7 @@ export function HistoryChart(props: {
   /** The security chips shown on the map: only their lines are drawn. */
   kinds: Set<EdgeKind>;
   /** The map's rates of the same flows, and when they were read, drawn after the 24 h. */
-  now?: { at: number; rates: { mtls: number; 'no-mtls': number } };
+  now?: { at: number; rates: Record<Security, number> };
   label?: string;
 }) {
   const { history, dir, now } = props;

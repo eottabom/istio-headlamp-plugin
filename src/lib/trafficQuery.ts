@@ -9,8 +9,9 @@
  * it used. A source report is kept only for a workload pair no destination reports in
  * any of these metrics (flows leaving the mesh, or going to a waypoint), with `unless`:
  * a sidecar calling an ambient workload over HTTP reports HTTP bytes, while the
- * destination's ztunnel reports TCP bytes, and the flow must still count once. A
- * sidecar source does not know the policy.
+ * destination's ztunnel reports TCP bytes, and the flow must still count once. The
+ * reporter is kept with the policy: a sidecar source always says `unknown`, while a
+ * destination saying `unknown` is ztunnel taking plaintext in.
  *
  * Waypoints report with reporter="waypoint", which is not read: behind a waypoint the
  * map draws client -> waypoint -> service.
@@ -41,6 +42,8 @@ const WL =
 const NS = 'source_workload_namespace, destination_workload_namespace';
 /** The `app` label of each end, kept so the map can group workloads by app. */
 const APPS = 'source_app, destination_app';
+/** The policy, and who reported it: `unknown` means plaintext only from a destination. */
+const POLICY = 'connection_security_policy, reporter';
 
 /** Escape a value for a PromQL label matcher. */
 export const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -69,7 +72,7 @@ const scoped =
 
 /** One reporter's bytes per second, per workload pair and policy, each metric tagged. */
 function reported(reporter: string, window: string, scope: Scope): string {
-  const by = `${WL}, ${APPS}, connection_security_policy`;
+  const by = `${WL}, ${APPS}, ${POLICY}`;
   const one = (metric: string) =>
     `label_replace(${scope(
       m => `sum by (${by}) (rate(${metric}{reporter="${reporter}"${m}}[${window}]))`
@@ -90,7 +93,7 @@ function flows(by: string, window: string, scope: Scope, drop = ''): string {
 
 /** Bytes per second between namespaces. */
 export function namespaceTrafficQuery(window: Window = DEFAULT_WINDOW): string {
-  return flows(`${NS}, connection_security_policy`, window, scoped([]));
+  return flows(`${NS}, ${POLICY}`, window, scoped([]));
 }
 
 /**
@@ -98,7 +101,7 @@ export function namespaceTrafficQuery(window: Window = DEFAULT_WINDOW): string {
  * peers in any namespace.
  */
 export function workloadTrafficQuery(namespaces: string[], window = DEFAULT_WINDOW): string {
-  return flows(`${WL}, ${APPS}, connection_security_policy`, window, scoped(namespaces));
+  return flows(`${WL}, ${APPS}, ${POLICY}`, window, scoped(namespaces));
 }
 
 /** The history of a node: the last 24 h, a point every 10 minutes. */
@@ -164,31 +167,26 @@ function notItself(target: HistoryTarget, side: 'source' | 'destination'): strin
 }
 
 /**
- * In and Out of a node per security policy, for a range query: one query, with a `dir`
- * label, counted once as on the map.
+ * In and Out of a node per security policy and reporter, for a range query: one query,
+ * with a `dir` label, counted once as on the map.
  */
 export function historyQuery(target: HistoryTarget): string {
   const side = (dir: 'in' | 'out') => {
     const [end, other] =
       dir === 'in' ? (['destination', 'source'] as const) : (['source', 'destination'] as const);
     const m = endOf(target, end);
-    const sum = flows(
-      'connection_security_policy',
-      HISTORY.window,
-      inner => inner(m),
-      notItself(target, other)
-    );
+    const sum = flows(POLICY, HISTORY.window, inner => inner(m), notItself(target, other));
     return `label_replace(${sum}, "dir", "${dir}", "", "")`;
   };
   return `${side('in')} or ${side('out')}`;
 }
 
 /**
- * The flow from `from` to `to` per security policy, for a range query: what an edge
- * carries, counted once as on the map, tagged as the In of `to`.
+ * The flow from `from` to `to` per security policy and reporter, for a range query: what
+ * an edge carries, counted once as on the map, tagged as the In of `to`.
  */
 export function flowHistoryQuery(from: HistoryTarget, to: HistoryTarget): string {
   const m = endOf(from, 'source', false) + endOf(to, 'destination', false);
-  const sum = flows('connection_security_policy', HISTORY.window, inner => inner(m));
+  const sum = flows(POLICY, HISTORY.window, inner => inner(m));
   return `label_replace(${sum}, "dir", "in", "", "")`;
 }

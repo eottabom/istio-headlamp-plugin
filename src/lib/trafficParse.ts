@@ -13,10 +13,22 @@ export const OUTSIDE_OUT = '@outside-out';
 export const isOutside = (peer: string) => peer === OUTSIDE_IN || peer === OUTSIDE_OUT;
 
 /**
- * no-mtls: plaintext (`none`), or not known (`unknown`), as in source reports of flows
- * leaving the mesh, which may still use TLS of their own.
+ * The `connection_security_policy` of a flow. A destination knows it: a sidecar says
+ * `mutual_tls` or `none`, ztunnel `mutual_tls` over HBONE and `unknown` for plaintext.
+ * A sidecar source always says `unknown`, and ztunnel as a source says `mutual_tls` only
+ * over HBONE. A source report is read only for flows no destination reports (leaving the
+ * mesh, going to a waypoint, or to another cluster), and some of those are mTLS, so its
+ * `unknown` is kept apart from plaintext.
  */
-export type Security = 'mtls' | 'no-mtls';
+export type Security = 'mtls' | 'no-mtls' | 'unknown';
+
+function securityOf(m: Labels): Security {
+  const policy = m.connection_security_policy;
+  if (policy === 'mutual_tls') return 'mtls';
+  if (policy === 'none') return 'no-mtls';
+  if (policy === 'unknown' && m.reporter === 'destination') return 'no-mtls';
+  return 'unknown';
+}
 
 interface Ends {
   /** `namespace`, `namespace/workload`, OUTSIDE_IN or OUTSIDE_OUT. */
@@ -69,7 +81,7 @@ export function flowsFromResult(result: Sample[] | null | undefined): Flow[] {
   for (const s of result ?? []) {
     const r = read(s);
     if (!r) continue;
-    const security = r.m.connection_security_policy === 'mutual_tls' ? 'mtls' : 'no-mtls';
+    const security = securityOf(r.m);
     const key = `${r.ends.source}|${r.ends.target}|${security}`;
     const prev = flows.get(key);
     if (prev) prev.bytesPerSec += r.rate;
@@ -90,14 +102,12 @@ export function formatRate(bytesPerSec: number): string {
 }
 
 /**
- * One point of a node's history: bytes per second with and without mTLS. Null when
- * Prometheus has nothing for that time, so a chart leaves a gap.
+ * One point of a node's history: bytes per second of each security, as on the map. Null
+ * when Prometheus has nothing for that time, so a chart leaves a gap.
  */
-export interface HistoryPoint {
+export interface HistoryPoint extends Record<Security, number | null> {
   /** Milliseconds since the epoch. */
   t: number;
-  mtls: number | null;
-  'no-mtls': number | null;
 }
 
 export interface History {
@@ -112,7 +122,7 @@ interface RangeSample {
 
 /**
  * A range query of historyQuery -> the In and Out points of every step from `start` to
- * `end` (seconds), oldest first. Policies other than mutual_tls add up into no-mtls; a
+ * `end` (seconds), oldest first. A series is read as the map reads a flow (securityOf); a
  * security with no sample at a time Prometheus has others counts as 0.
  */
 export function historyFromResult(
@@ -123,11 +133,11 @@ export function historyFromResult(
   for (const s of result ?? []) {
     const dir = s.metric?.dir;
     if (dir !== 'in' && dir !== 'out') continue;
-    const security = s.metric?.connection_security_policy === 'mutual_tls' ? 'mtls' : 'no-mtls';
+    const security = securityOf(s.metric ?? {});
     for (const [at, v] of s.values ?? []) {
       const rate = Number(v);
       if (!Number.isFinite(rate)) continue;
-      const point = sides[dir].get(at) ?? { t: at * 1000, mtls: 0, 'no-mtls': 0 };
+      const point = sides[dir].get(at) ?? { t: at * 1000, mtls: 0, 'no-mtls': 0, unknown: 0 };
       point[security] = (point[security] ?? 0) + rate;
       sides[dir].set(at, point);
     }
@@ -135,7 +145,7 @@ export function historyFromResult(
   const steps = (m: Map<number, HistoryPoint>) => {
     const points: HistoryPoint[] = [];
     for (let at = range.start; at <= range.end; at += range.step) {
-      points.push(m.get(at) ?? { t: at * 1000, mtls: null, 'no-mtls': null });
+      points.push(m.get(at) ?? { t: at * 1000, mtls: null, 'no-mtls': null, unknown: null });
     }
     return points;
   };
@@ -151,7 +161,7 @@ export function historyFromResult(
 export function withNow(
   points: HistoryPoint[],
   at: number,
-  rates: { mtls: number; 'no-mtls': number }
+  rates: Record<Security, number>
 ): HistoryPoint[] {
   const last = points[points.length - 1];
   if (last && at <= last.t) return points;

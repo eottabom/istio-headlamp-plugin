@@ -29,7 +29,6 @@ import {
   BackgroundVariant,
   Controls,
   Edge,
-  MarkerType,
   Node,
   Panel,
   ReactFlow,
@@ -80,6 +79,8 @@ import {
 } from '../lib/trafficQuery';
 import { useCoveredList } from '../lib/useReadScope';
 import {
+  EDGE_KINDS,
+  EDGE_TEXT,
   EdgeData,
   edgeStyle,
   HiddenFlows,
@@ -98,11 +99,6 @@ import { useTrafficHistory } from './useTrafficHistory';
 
 const nodeTypes = { traffic: TrafficNodeView, group: NamespaceGroup };
 const edgeTypes = { traffic: TrafficEdgeView };
-const ALL_KINDS: EdgeKind[] = ['mtls', 'no-mtls'];
-const KIND_TEXT: Record<EdgeKind, string> = {
-  mtls: 'mTLS',
-  'no-mtls': 'No mTLS',
-};
 const GROUP_BY: [GroupBy, string][] = [
   ['namespace', 'Namespace'],
   ['workload', 'Workload'],
@@ -372,7 +368,8 @@ function toFlow(
   const edges: Edge[] = graph.edges.map(e => {
     const data: EdgeData = {
       edge: e,
-      points: layout.edges.get(e.id),
+      route: layout.edges.get(e.id),
+      look: edgeStyle(e.kind, theme),
       faded: !!near && !near.edges.has(e.id),
       showRate: !!near?.edges.has(e.id),
     };
@@ -385,7 +382,6 @@ function toFlow(
       selectable: false,
       // Above the namespace boxes, whose background would wash them out.
       zIndex: near?.edges.has(e.id) ? 3 : 1,
-      markerEnd: { type: MarkerType.ArrowClosed, color: edgeStyle(e.kind, theme).color },
     };
   });
   return { nodes, edges };
@@ -413,7 +409,7 @@ function TrafficCanvas() {
   const flow = useReactFlow();
   const prom = usePrometheus();
   const [namespaces, setNamespaces] = useSelectedNamespaces();
-  const [shown, setShown] = useState(new Set<EdgeKind>(ALL_KINDS));
+  const [shown, setShown] = useState(new Set<EdgeKind>(EDGE_KINDS));
   const [rateWindow, setRateWindow] = useState<Window>(DEFAULT_WINDOW);
   // Null until the viewer picks one; the default follows the selection.
   const [pickedGroupBy, setGroupBy] = useState<GroupBy | null>(null);
@@ -600,10 +596,10 @@ function TrafficCanvas() {
           ))}
         </ChipGroup>
         <ChipGroup>
-          {ALL_KINDS.map(k => (
+          {EDGE_KINDS.map(k => (
             <ChipToggle
               key={k}
-              label={KIND_TEXT[k]}
+              label={EDGE_TEXT[k]}
               active={shown.has(k)}
               onClick={() => flip(k)}
             />

@@ -3,6 +3,7 @@ import {
   effectiveMtls,
   namespaceWidePolicies,
   peerAuthenticationScope,
+  peerAuthModeHedge,
   peerAuthPrecedence,
   siblingsUnreadWhy,
 } from '../lib/peerAuthScope';
@@ -12,53 +13,76 @@ const pa = (namespace: string, selectorLabels?: Record<string, string>) => ({
   selectorLabels,
 });
 
+const known = (namespace: string) => ({ state: 'known' as const, namespace });
+const UNKNOWN = { state: 'unknown' as const };
+
 describe('peerAuthenticationScope', () => {
   it('reads a selectorless policy in the root namespace as mesh-wide', () => {
-    expect(peerAuthenticationScope(pa('istio-system'), 'istio-system')).toContain('Mesh-wide');
+    expect(peerAuthenticationScope(pa('istio-system'), known('istio-system'))).toContain(
+      'Mesh-wide'
+    );
   });
 
   // The AKS add-on puts the control plane, and with it the root namespace,
   // outside istio-system; mesh-wide is mesh-wide there too.
   it('follows the root namespace when it is not istio-system', () => {
-    expect(peerAuthenticationScope(pa('aks-istio-system'), 'aks-istio-system')).toContain(
+    expect(peerAuthenticationScope(pa('aks-istio-system'), known('aks-istio-system'))).toContain(
       'Mesh-wide'
     );
   });
 
   it('does not call istio-system mesh-wide when the root namespace is elsewhere', () => {
-    expect(peerAuthenticationScope(pa('istio-system'), 'mesh-root')).toBe('Namespace istio-system');
+    expect(peerAuthenticationScope(pa('istio-system'), known('mesh-root'))).toBe(
+      'Namespace istio-system'
+    );
   });
 
   it('reads a selector as narrowing the policy to those workloads', () => {
-    expect(peerAuthenticationScope(pa('shop', { app: 'reviews' }), 'istio-system')).toBe(
+    expect(peerAuthenticationScope(pa('shop', { app: 'reviews' }), known('istio-system'))).toBe(
       'Selected workloads'
     );
   });
 
   it('treats an empty selector in the root namespace as mesh-wide', () => {
-    expect(peerAuthenticationScope(pa('mesh-root', {}), 'mesh-root')).toContain('Mesh-wide');
+    expect(peerAuthenticationScope(pa('mesh-root', {}), known('mesh-root'))).toContain('Mesh-wide');
   });
 
   it('treats an empty selector outside the root namespace as namespace-wide', () => {
-    expect(peerAuthenticationScope(pa('shop', {}), 'mesh-root')).toBe('Namespace shop');
+    expect(peerAuthenticationScope(pa('shop', {}), known('mesh-root'))).toBe('Namespace shop');
   });
 
   it('reports a non-empty selector in the root namespace as ignored', () => {
-    expect(peerAuthenticationScope(pa('mesh-root', { app: 'reviews' }), 'mesh-root')).toContain(
-      'Ignored'
-    );
+    expect(
+      peerAuthenticationScope(pa('mesh-root', { app: 'reviews' }), known('mesh-root'))
+    ).toContain('Ignored');
   });
 
   it('names the namespace for a policy outside the root one', () => {
-    expect(peerAuthenticationScope(pa('shop'), 'istio-system')).toBe('Namespace shop');
+    expect(peerAuthenticationScope(pa('shop'), known('istio-system'))).toBe('Namespace shop');
   });
 
   it('does not guess mesh-wide scope when the root namespace cannot be read', () => {
-    expect(peerAuthenticationScope(pa('istio-system'), null)).toContain('Cannot determine');
+    expect(peerAuthenticationScope(pa('istio-system'), UNKNOWN)).toContain('Cannot determine');
+  });
+
+  // Istiods take istio-system and ops-root as their roots, both known.
+  it('states the scope outside every root an istiod may take, and only there', () => {
+    const split = { state: 'unknown' as const, candidates: ['istio-system', 'ops-root'] };
+    expect(peerAuthenticationScope(pa('shop', { app: 'reviews' }), split)).toBe(
+      'Selected workloads'
+    );
+    expect(peerAuthenticationScope(pa('shop'), split)).toBe('Namespace shop');
+    // Each istiod applies it its own way in a root some of them take.
+    expect(peerAuthenticationScope(pa('ops-root', { app: 'reviews' }), split)).toBe(
+      'Selected workloads, but ignored by the istiods that take this namespace as the root'
+    );
+    expect(peerAuthenticationScope(pa('ops-root'), split)).toBe(
+      'Namespace ops-root, but mesh-wide for the istiods that take it as the root'
+    );
   });
 
   it('does not claim a selector is effective when the root namespace cannot be read', () => {
-    expect(peerAuthenticationScope(pa('shop', { app: 'reviews' }), null)).toContain(
+    expect(peerAuthenticationScope(pa('shop', { app: 'reviews' }), UNKNOWN)).toContain(
       'Cannot determine'
     );
   });
@@ -307,5 +331,40 @@ describe('siblingsUnreadWhy', () => {
       'cluster settings limit the namespaces listed, so the other PeerAuthentications here are not read'
     );
     expect(siblingsUnreadWhy(false)).toBe('the other PeerAuthentications here could not be read');
+  });
+});
+
+describe('peerAuthModeHedge', () => {
+  // peerAuthPrecedence gives a selector policy no precedence of its own.
+  const notApplicable = { state: 'not-applicable' as const };
+  const selector = (rootUnconfirmed: boolean) =>
+    ({ type: 'selector', namespace: 'ops-root', labels: { app: 'a' }, rootUnconfirmed } as const);
+
+  // istiod drops a selector in the root, and this namespace may be it.
+  it('hedges the mode of a selector policy that may sit in the root', () => {
+    expect(peerAuthModeHedge(selector(true), notApplicable)).toEqual({
+      conditional: true,
+      selectorMayBeIgnored: true,
+    });
+  });
+
+  it('states the mode outright once the namespace is known not to be the root', () => {
+    expect(peerAuthModeHedge(selector(false), notApplicable)).toEqual({
+      conditional: false,
+      selectorMayBeIgnored: false,
+    });
+  });
+
+  // With no selector there is nothing to drop: in the root it is mesh-wide.
+  it('does not hedge a namespace-wide policy for the root alone', () => {
+    const namespaceWide = {
+      type: 'namespace',
+      namespace: 'ops-root',
+      rootUnconfirmed: true,
+    } as const;
+    expect(peerAuthModeHedge(namespaceWide, { state: 'in-effect', ignored: [] }).conditional).toBe(
+      false
+    );
+    expect(peerAuthModeHedge(namespaceWide, { state: 'unconfirmed' }).conditional).toBe(true);
   });
 });

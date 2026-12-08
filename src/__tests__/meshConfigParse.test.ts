@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  agreedMeshRoot,
   meshDefaultMissingText,
   meshDefaultScopeText,
   meshRootNamespace,
   meshRootsAgree,
+  meshRootVerdict,
   parseMeshConfig,
   pickMeshConfigMap,
+  rootElsewhere,
   rootUnconfirmedWhy,
 } from '../lib/meshConfigParse';
 
@@ -330,7 +333,234 @@ describe('which proxies the defaults reach', () => {
   });
 });
 
+describe('agreedMeshRoot', () => {
+  it('gives the root the mesh configs agree on, or nothing', () => {
+    expect(agreedMeshRoot([cm('istio', 'rootNamespace: mesh-root')])).toBe('mesh-root');
+    expect(agreedMeshRoot([cm('istio-ca-root-cert')])).toBe('istio-system');
+    expect(
+      agreedMeshRoot([cm('istio', 'trustDomain: a'), cm('istio-canary', 'rootNamespace: x')])
+    ).toBeUndefined();
+  });
+});
+
+// A ConfigMap of the namespace an istiod runs in.
+const inNs = (namespace: string, name: string, mesh?: string) => ({
+  ...cm(name, mesh),
+  metadata: { name, namespace },
+});
+const reader = (namespace: string, running = ['istio'], shared = false) => ({
+  namespace,
+  stopped: [],
+  running,
+  shared,
+});
+
+describe('rootElsewhere', () => {
+  it('keeps nothing open with no istiod elsewhere', () => {
+    expect(rootElsewhere('istio-system', [], null)).toEqual({
+      unread: [],
+      unreadIstiods: 0,
+      differ: [],
+    });
+  });
+
+  // Each istiod reads the mesh config of its own namespace.
+  it('settles when the istiod elsewhere takes the same root, set or defaulted', () => {
+    const others = [reader('istio-ops'), reader('istio-edge')];
+    const maps = [
+      inNs('istio-ops', 'istio', 'rootNamespace: istio-system'),
+      inNs('istio-edge', 'istio-ca-root-cert'),
+    ];
+    expect(rootElsewhere('istio-system', others, maps)).toEqual({
+      unread: [],
+      unreadIstiods: 0,
+      differ: [],
+    });
+  });
+
+  it('names the istiod elsewhere that takes another root', () => {
+    const maps = [
+      inNs('istio-system', 'istio', 'rootNamespace: istio-system'),
+      inNs('istio-ops', 'istio', 'rootNamespace: ops-root'),
+    ];
+    expect(rootElsewhere('istio-system', [reader('istio-ops')], maps)).toEqual({
+      unread: [],
+      unreadIstiods: 0,
+      differ: [{ namespace: 'istio-ops', root: 'ops-root', several: false }],
+    });
+    // Two revisions there take it together.
+    expect(
+      rootElsewhere(
+        'istio-system',
+        [reader('istio-ops', ['istio', 'istio-canary'])],
+        [
+          inNs('istio-ops', 'istio', 'rootNamespace: ops-root'),
+          inNs('istio-ops', 'istio-canary', 'rootNamespace: ops-root'),
+        ]
+      ).differ
+    ).toEqual([{ namespace: 'istio-ops', root: 'ops-root', several: true }]);
+  });
+
+  // Its own revisions disagree, or a shared mesh config may set the root.
+  it('names the istiod elsewhere whose root is not known', () => {
+    const maps = [
+      inNs('istio-ops', 'istio', 'trustDomain: a'),
+      inNs('istio-ops', 'istio-canary', 'rootNamespace: x'),
+    ];
+    expect(rootElsewhere('istio-system', [reader('istio-ops')], maps).differ).toEqual([
+      { namespace: 'istio-ops', root: undefined, several: false },
+    ]);
+    expect(
+      rootElsewhere(
+        'istio-system',
+        [reader('istio-ops', ['istio'], true)],
+        [inNs('istio-ops', 'istio', 'trustDomain: a')]
+      ).differ
+    ).toEqual([{ namespace: 'istio-ops', root: undefined, several: false }]);
+  });
+
+  it('keeps every namespace elsewhere open when no ConfigMaps came back', () => {
+    expect(rootElsewhere('istio-system', [reader('a'), reader('b')], null)).toEqual({
+      unread: ['a', 'b'],
+      unreadIstiods: 2,
+      differ: [],
+    });
+  });
+
+  // One namespace failing says nothing of what another one's mesh config says.
+  it('still compares the namespaces that were read beside one that was not', () => {
+    const maps = [inNs('istio-ops', 'istio', 'rootNamespace: ops-root')];
+    expect(
+      rootElsewhere('istio-system', [reader('istio-edge'), reader('istio-ops')], maps, [
+        'istio-edge',
+      ])
+    ).toEqual({
+      unread: ['istio-edge'],
+      unreadIstiods: 1,
+      differ: [{ namespace: 'istio-ops', root: 'ops-root', several: false }],
+    });
+  });
+});
+
+describe('meshRootVerdict', () => {
+  const others = [reader('istio-ops')];
+  const verdict = (
+    state: 'loading' | 'complete' | 'partial' | 'unreadable',
+    maps: ReturnType<typeof inNs>[] | null,
+    own = true,
+    agree = true
+  ) =>
+    meshRootVerdict({
+      own,
+      agree,
+      namespace: 'istio-system',
+      root: 'istio-system',
+      where: 'known',
+      others,
+      readOf: () => state,
+      configMaps: maps,
+    });
+  const same = [inNs('istio-ops', 'istio', 'rootNamespace: istio-system')];
+  const other = [inNs('istio-ops', 'istio', 'rootNamespace: ops-root')];
+
+  it('waits, unconfirmed, while another namespace is still being read', () => {
+    expect(verdict('loading', null)).toMatchObject({ rootVerified: false, rootLoading: true });
+    // Even with what arrived: it may be one cluster's answer of several.
+    expect(verdict('loading', same)).toMatchObject({ rootVerified: false, rootLoading: true });
+  });
+
+  it('confirms the root once every istiod elsewhere takes it', () => {
+    expect(verdict('complete', same)).toMatchObject({ rootVerified: true, rootLoading: false });
+    expect(verdict('complete', same).rootCandidates).toBeUndefined();
+  });
+
+  it('names an unread namespace, never confirming the root', () => {
+    for (const state of ['partial', 'unreadable'] as const) {
+      expect(verdict(state, same)).toMatchObject({
+        rootVerified: false,
+        rootLoading: false,
+        rootWhy: 'another istiod runs in istio-ops, and its mesh config could not be read',
+      });
+      // The root another istiod takes is not known, so neither are the candidates.
+      expect(verdict(state, same).rootCandidates).toBeUndefined();
+    }
+  });
+
+  it('names the root an istiod elsewhere takes, and gives both as candidates', () => {
+    expect(verdict('complete', other)).toMatchObject({
+      rootVerified: false,
+      rootLoading: false,
+      rootWhy: 'the istiod in istio-ops takes ops-root as the root',
+      rootCandidates: ['istio-system', 'ops-root'],
+    });
+  });
+
+  it('gives no candidates when another root is possible but not named', () => {
+    const unparsed = [inNs('istio-ops', 'istio', '\tnot: [valid')];
+    expect(verdict('complete', unparsed).rootCandidates).toBeUndefined();
+  });
+
+  it('does not look elsewhere when the control-plane namespace was not read', () => {
+    expect(verdict('loading', null, false)).toMatchObject({
+      rootVerified: false,
+      rootLoading: false,
+      rootElsewhere: { unread: [], differ: [] },
+    });
+  });
+
+  // Its revisions disagree: the root is open at once, and the other
+  // namespaces that answered are named beside that.
+  it('still names the namespaces elsewhere when the revisions here disagree', () => {
+    const own =
+      'the mesh configs in istio-system disagree, one cannot be parsed, or a shared one may set the root';
+    expect(verdict('unreadable', null, true, false)).toMatchObject({
+      rootVerified: false,
+      rootLoading: false,
+      rootWhy: `${own}; another istiod runs in istio-ops, and its mesh config could not be read`,
+    });
+    expect(verdict('complete', other, true, false).rootWhy).toBe(
+      `${own}; the istiod in istio-ops takes ops-root as the root`
+    );
+    // One still loading is not called unread, and does not hold the verdict.
+    expect(verdict('loading', null, true, false)).toMatchObject({
+      rootLoading: false,
+      rootWhy: own,
+    });
+    expect(verdict('complete', other, true, false).rootCandidates).toBeUndefined();
+  });
+});
+
 describe('rootUnconfirmedWhy', () => {
+  it('names the istiods elsewhere that keep the root open', () => {
+    expect(rootUnconfirmedWhy('known', { unread: ['istio-ops'], differ: [] })).toBe(
+      'another istiod runs in istio-ops, and its mesh config could not be read'
+    );
+    // Two revisions run in the one namespace that could not be read.
+    expect(
+      rootUnconfirmedWhy('known', { unread: ['istio-ops'], unreadIstiods: 2, differ: [] })
+    ).toBe('other istiods run in istio-ops, and their mesh configs could not be read');
+    expect(rootUnconfirmedWhy('known', { unread: ['a', 'b', 'c'], differ: [] })).toBe(
+      'other istiods run in a, b and c, and their mesh configs could not be read'
+    );
+    expect(
+      rootUnconfirmedWhy('known', {
+        unread: [],
+        differ: [
+          { namespace: 'istio-ops', root: 'ops-root', several: false },
+          { namespace: 'istio-edge', root: undefined, several: false },
+          { namespace: 'istio-blue', root: 'blue-root', several: true },
+        ],
+      })
+    ).toBe(
+      'the istiod in istio-ops takes ops-root as the root; the istiod in istio-edge may take another root: a mesh config there cannot be parsed, the mesh configs there disagree, or a shared one may set it; the istiods in istio-blue take blue-root as the root'
+    );
+    // Only where istiod's own namespace is known; and nothing open falls back.
+    expect(rootUnconfirmedWhy('hidden', { unread: ['a'], differ: [] })).toBe(HIDDEN_ISTIOD);
+    expect(rootUnconfirmedWhy('known', { unread: [], differ: [] })).toBe(
+      'mesh config not readable, its revisions disagree, or a shared mesh config may set the root'
+    );
+  });
+
   it('gives why the namespace istiod runs in, or its mesh config, is not known', () => {
     expect(rootUnconfirmedWhy('hidden')).toBe(HIDDEN_ISTIOD);
     expect(rootUnconfirmedWhy('not-found')).toBe(NOT_FOUND);

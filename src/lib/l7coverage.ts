@@ -38,6 +38,8 @@ export function useL7Coverage(policy: L7Subject) {
     rootNamespace,
     rootVerified,
     where,
+    rootWhy,
+    rootCandidates,
     loading: meshConfigLoading,
   } = useMeshConfig(policy.cluster);
   // Only a selector in the confirmed root crosses namespaces, so only then are
@@ -122,5 +124,7 @@ export function useL7Coverage(policy: L7Subject) {
     rootNamespace,
     rootVerified,
     istiodWhere: where,
+    rootWhy,
+    rootCandidates,
   });
 }

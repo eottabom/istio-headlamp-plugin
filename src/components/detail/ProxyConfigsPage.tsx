@@ -24,7 +24,7 @@ export function ProxyConfigsPage() {
     defaultConfig,
     sourceName,
     namespace,
-    loading,
+    configLoading,
     error,
     configMapsBySettings,
     where,
@@ -42,7 +42,7 @@ export function ProxyConfigsPage() {
         defaultConfig={defaultConfig}
         sourceName={sourceName}
         namespace={namespace}
-        loading={loading}
+        loading={configLoading}
         error={error}
         bySettings={configMapsBySettings}
         where={where}

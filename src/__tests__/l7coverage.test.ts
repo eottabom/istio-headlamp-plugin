@@ -1056,6 +1056,26 @@ describe('which data plane enforces a selector policy', () => {
     expect(result.state === 'unknown' && result.reason).toContain('not in the mesh');
   });
 
+  // Were it the root, the policy would reach every workload in the mesh.
+  it('says a namespace outside the mesh may be the root while the root is open', () => {
+    const outside = { ...READY, ambientEnabled: false, namespaces: [namespace('shop')] };
+    const open = resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
+      ...outside,
+      rootVerified: false,
+      rootWhy: 'mesh config not readable',
+    });
+    expect(open.state === 'unknown' && open.reason).toContain(
+      'unless it is the mesh root namespace, which is not confirmed (mesh config not readable)'
+    );
+    // Every root an istiod takes is known, and shop is none of them.
+    const split = resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
+      ...outside,
+      rootVerified: false,
+      rootCandidates: ['istio-system', 'ops-root'],
+    });
+    expect(split.state === 'unknown' && split.reason).not.toContain('mesh root');
+  });
+
   it('cannot judge a namespace it could not read', () => {
     expect(
       resolveL7Coverage(selectorPolicy('ALLOW', [paths]), { ...READY, namespaces: null }).state
@@ -1306,6 +1326,69 @@ describe('selector policy edge cases', () => {
     expect(result.state === 'unknown' && result.reason).toContain(
       'root namespace is not confirmed'
     );
+  });
+
+  // Istiods that take different roots, each known: a namespace none of them
+  // takes is not the root, so the policy there is judged for its namespace.
+  it('judges a policy outside every root an istiod may take', () => {
+    const policy = selectorPolicy('DENY', [paths]);
+    const unconfirmed = {
+      ...READY,
+      rootVerified: false,
+      rootWhy: 'the istiod in istio-ops takes ops-root as the root',
+    };
+    expect(
+      resolveL7Coverage(policy, { ...unconfirmed, rootCandidates: ['istio-system', 'ops-root'] })
+    ).toEqual(resolveL7Coverage(policy, READY));
+    const inCandidate = resolveL7Coverage(policy, {
+      ...unconfirmed,
+      rootCandidates: ['istio-system', policy.metadata.namespace!],
+    });
+    expect(inCandidate.state === 'unknown' && inCandidate.reason).toBe(
+      'the mesh root namespace is not confirmed (the istiod in istio-ops takes ops-root as the root), so whether this policy applies mesh-wide is unknown'
+    );
+  });
+
+  // Without ztunnel too: in a root another istiod takes, the policy reaches
+  // that istiod's proxies everywhere, so its scope is not this namespace's.
+  it('leaves a policy in another candidate root unknown without ambient', () => {
+    const policy = selectorPolicy('DENY', [paths]);
+    const inputs = {
+      ...READY,
+      ambientEnabled: false,
+      namespaces: SIDECAR_NS,
+      rootVerified: false,
+      rootWhy: 'the istiod in istio-ops takes ops-root as the root',
+    };
+    expect(
+      resolveL7Coverage(policy, {
+        ...inputs,
+        rootCandidates: ['istio-system', policy.metadata.namespace!],
+      }).state
+    ).toBe('unknown');
+    expect(
+      resolveL7Coverage(policy, { ...inputs, rootCandidates: ['istio-system', 'ops-root'] }).state
+    ).toBe('sidecar');
+  });
+
+  // With no ztunnel, sidecars enforce it wherever it reaches, but as the
+  // root it would reach every namespace, so that stays said.
+  it('keeps the reach open for a sidecar policy while the roots are not known', () => {
+    const policy = selectorPolicy('DENY', [paths]);
+    const sidecarOnly = { ...READY, ambientEnabled: false, namespaces: SIDECAR_NS };
+    const why = 'another istiod runs in istio-ops, and its mesh config could not be read';
+    expect(
+      resolveL7Coverage(policy, { ...sidecarOnly, rootVerified: false, rootWhy: why })
+    ).toMatchObject({ state: 'sidecar', rootUnconfirmed: why });
+    // Known roots, or a confirmed one, say shop is not the root.
+    for (const known of [
+      { rootVerified: false, rootWhy: why, rootCandidates: ['istio-system', 'ops-root'] },
+      { rootVerified: true },
+    ]) {
+      const result = resolveL7Coverage(policy, { ...sidecarOnly, ...known });
+      expect(result.state).toBe('sidecar');
+      expect(result).not.toHaveProperty('rootUnconfirmed');
+    }
   });
 
   // A rule with no L7 attribute can still match nothing at ztunnel, for example

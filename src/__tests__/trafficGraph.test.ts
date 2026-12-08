@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildGraph,
+  bySecurity,
   defaultGroupBy,
+  drawnNode,
+  edgeFlows,
+  edgeFocus,
   EdgeKind,
   foldId,
   GraphView,
+  historyTarget,
+  isApp,
   levelOf,
   neighbourhood,
+  nodeTraffic,
+  openedNamespace,
   structureKey,
 } from '../lib/trafficGraph';
 import { Flow, OUTSIDE_IN, OUTSIDE_OUT } from '../lib/trafficParse';
@@ -163,6 +171,8 @@ describe('Group By', () => {
       ['shop/web', false],
     ]);
     expect(g.edges.find(e => e.id === 'shop/web>shop/db:mtls')?.rate).toBe(1);
+    expect(isApp('shop/app=web')).toBe(true);
+    expect(isApp('shop/web')).toBe(false);
   });
 });
 
@@ -177,6 +187,7 @@ describe('Fold > 10 peers', () => {
       kind: 'fold',
       name: '12 namespaces',
       count: 12,
+      foldOf: { node: 'mon', side: 'out', peers: expect.arrayContaining(['ns0', 'ns11']) },
     });
     expect(g.edges).toEqual([
       expect.objectContaining({ source: 'mon', target: foldId('mon', 'out'), rate: 1200 }),
@@ -218,5 +229,184 @@ describe('Hide < 1%', () => {
     );
     expect(h.edges.map(e => e.id).sort()).toEqual(['a>b:mtls', 'x>c:mtls']);
     expect(h.hidden).toEqual({ folded: 0, small: 1 });
+  });
+});
+
+describe('nodeTraffic', () => {
+  const flows: Flow[] = [
+    flow('a/x', 'b/y', 'mtls', 5),
+    flow('a/x', 'b/y', 'no-mtls', 1),
+    flow('c/z', 'b/y', 'mtls', 2),
+    flow('b/y', OUTSIDE_OUT, 'no-mtls', 3),
+  ];
+  const wl = { ...top, groupBy: 'workload' as const };
+  const node = (g: ReturnType<typeof buildGraph>, id: string) => g.nodes.find(n => n.id === id)!;
+
+  it('lists In and Out peer by peer and security, biggest first, with totals', () => {
+    const t = nodeTraffic(flows, wl, node(buildGraph(flows, wl), 'b/y'));
+    expect(t.in).toEqual([
+      { peer: 'a/x', kind: 'mtls', rate: 5 },
+      { peer: 'c/z', kind: 'mtls', rate: 2 },
+      { peer: 'a/x', kind: 'no-mtls', rate: 1 },
+    ]);
+    expect(t.out).toEqual([{ peer: OUTSIDE_OUT, kind: 'no-mtls', rate: 3 }]);
+    expect([t.inRate, t.outRate]).toEqual([8, 3]);
+  });
+
+  it('follows the security chips, and keeps flows that Hide leaves out', () => {
+    const mtlsOnly = { ...wl, kinds: new Set<EdgeKind>(['mtls']) };
+    const t = nodeTraffic(flows, mtlsOnly, node(buildGraph(flows, wl), 'b/y'));
+    expect(t.in.map(r => r.kind)).toEqual(['mtls', 'mtls']);
+    const hiding = { ...wl, minShare: 0.2 };
+    const g = buildGraph(flows, hiding);
+    expect(g.edges.map(e => e.id)).not.toContain('a/x>b/y:no-mtls');
+    expect(nodeTraffic(flows, hiding, node(g, 'b/y')).in).toHaveLength(3);
+  });
+
+  it('names the workloads behind an app node', () => {
+    const apps: Flow[] = [
+      { ...flow('shop/web-v1', 'shop/db', 'mtls'), sourceApp: 'web' },
+      { ...flow('shop/web-v2', 'shop/db', 'mtls'), sourceApp: 'web' },
+    ];
+    const view = { ...inside('shop'), groupBy: 'app' as const };
+    const t = nodeTraffic(apps, view, node(buildGraph(apps, view), 'shop/app=web'));
+    expect(t.workloads).toEqual(['shop/web-v1', 'shop/web-v2']);
+    expect(t.out).toEqual([{ peer: 'shop/db', kind: 'mtls', rate: 2 }]);
+  });
+
+  it('gives a fold node the peers it holds, with what they exchange', () => {
+    const scraper = Array.from({ length: 12 }, (_, i) => flow('mon', `ns${i}`, 'mtls', i));
+    const view = { ...top, foldOver: 10 };
+    const t = nodeTraffic(scraper, view, node(buildGraph(scraper, view), foldId('mon', 'out')));
+    expect(t.out).toHaveLength(12);
+    expect(t.out[0]).toEqual({ peer: 'ns11', kind: 'mtls', rate: 11 });
+    expect(t.in).toEqual([]);
+  });
+});
+
+describe('edgeFlows', () => {
+  it('lists the workload pairs a namespace edge stands for', () => {
+    const flows = [flow('b/x', 'shop/web', 'mtls', 1), flow('b/y', 'shop/web', 'mtls', 4)];
+    const view = inside('shop');
+    const g = buildGraph(flows, view);
+    const edge = g.edges.find(e => e.id === 'b>shop/web:mtls')!;
+    expect(edgeFlows(flows, view, g, edge)).toEqual([
+      { source: 'b/y', target: 'shop/web', kind: 'mtls', rate: 4 },
+      { source: 'b/x', target: 'shop/web', kind: 'mtls', rate: 1 },
+    ]);
+  });
+
+  it('lists the folded flows of a fold edge, of its security only', () => {
+    const flows = [
+      ...Array.from({ length: 12 }, (_, i) => flow('mon', `ns${i}`, 'mtls')),
+      flow('mon', 'ns0', 'no-mtls'),
+    ];
+    const view = { ...top, foldOver: 10 };
+    const g = buildGraph(flows, view);
+    const edge = g.edges.find(e => e.id === `mon>${foldId('mon', 'out')}:mtls`)!;
+    const rows = edgeFlows(flows, view, g, edge);
+    expect(rows).toHaveLength(12);
+    expect(rows.every(r => r.kind === 'mtls' && r.source === 'mon')).toBe(true);
+  });
+});
+
+describe('edgeFocus and drawnNode', () => {
+  it('keeps the selected edge and its ends, and nothing for an edge no longer drawn', () => {
+    const g = buildGraph([flow('a', 'b', 'mtls'), flow('c', 'd', 'mtls')], top);
+    const f = edgeFocus(g, 'a>b:mtls')!;
+    expect([...f.nodes].sort()).toEqual(['a', 'b']);
+    expect([...f.edges]).toEqual(['a>b:mtls']);
+    expect(edgeFocus(g, 'x>y:mtls')).toBeNull();
+    expect(edgeFocus(g, null)).toBeNull();
+  });
+
+  it('finds a peer on the map, or the fold node holding it', () => {
+    const flows = Array.from({ length: 12 }, (_, i) => flow('mon', `ns${i}`, 'mtls'));
+    const g = buildGraph([...flows, flow('a', 'mon', 'mtls')], { ...top, foldOver: 10 });
+    expect(drawnNode(g, 'a', 'mon')).toBe('a');
+    expect(drawnNode(g, 'ns3', 'mon')).toBe(foldId('mon', 'out'));
+    expect(drawnNode(g, 'gone', 'mon')).toBeNull();
+  });
+});
+
+describe('historyTarget', () => {
+  it('reads a namespace, a workload or an app, and nothing for fold or outside nodes', () => {
+    const flows: Flow[] = [
+      { ...flow('shop/web-v1', 'shop/db', 'mtls'), sourceApp: 'web' },
+      flow('mon', OUTSIDE_OUT, 'mtls'),
+    ];
+    const view = { ...inside('shop'), groupBy: 'app' as const };
+    const apps = buildGraph(flows, view);
+    const byId = (g: ReturnType<typeof buildGraph>, id: string) => g.nodes.find(n => n.id === id)!;
+    const at = (id: string) => historyTarget(byId(apps, id), view);
+    expect(at('shop/app=web')).toEqual({ namespace: 'shop', app: 'web' });
+    expect(at('shop/db')).toEqual({ namespace: 'shop', workload: 'db' });
+    expect(at(OUTSIDE_OUT)).toBeNull();
+    const fold = { id: foldId('a', 'in'), kind: 'fold' as const, name: '12 peers' };
+    expect(historyTarget(fold, view)).toBeNull();
+  });
+
+  it('keeps a node outside the selected namespaces to its traffic with them', () => {
+    const view = { ...inside('shop', 'pay'), groupBy: 'workload' as const };
+    const g = buildGraph([flow('shop/web', 'mon/api', 'mtls')], view);
+    const api = g.nodes.find(n => n.id === 'mon/api')!;
+    expect(historyTarget(api, view)).toEqual({
+      namespace: 'mon',
+      workload: 'api',
+      peers: ['pay', 'shop'],
+    });
+    const byNs = inside('shop');
+    const mon = buildGraph([flow('shop/web', 'mon/api', 'mtls')], byNs).nodes.find(
+      n => n.id === 'mon'
+    )!;
+    expect(historyTarget(mon, byNs)).toEqual({ namespace: 'mon', peers: ['shop'] });
+    const all = buildGraph([flow('shop', 'mon', 'mtls')], top);
+    expect(historyTarget(all.nodes.find(n => n.id === 'mon')!, top)).toEqual({ namespace: 'mon' });
+  });
+});
+
+describe('an opened namespace', () => {
+  const flows: Flow[] = [
+    flow('shop/web', 'shop/db', 'mtls', 9),
+    flow('shop/web', 'b/api', 'mtls', 2),
+    flow('c/job', 'shop/db', 'no-mtls', 1),
+    flow('shop/cron', 'shop/db', 'mtls', 4),
+  ];
+  const view = inside('shop');
+  const g = buildGraph(flows, view);
+
+  it('stands for its workloads, and is not one when drawn as a node', () => {
+    expect(openedNamespace(g, 'shop')).toEqual({
+      id: 'shop',
+      kind: 'namespace',
+      name: 'shop',
+      count: 3,
+      opened: true,
+    });
+    expect(openedNamespace(g, 'b')).toBeNull();
+    expect(openedNamespace(g, 'nowhere')).toBeNull();
+  });
+
+  it('counts what crosses its border, and lists all its workloads', () => {
+    const t = nodeTraffic(flows, view, openedNamespace(g, 'shop')!);
+    expect(t.in).toEqual([{ peer: 'c', kind: 'no-mtls', rate: 1 }]);
+    expect(t.out).toEqual([{ peer: 'b', kind: 'mtls', rate: 2 }]);
+    expect(t.workloads).toEqual(['shop/cron', 'shop/db', 'shop/web']);
+  });
+
+  it('keeps its workloads and their peers when selected', () => {
+    const n = neighbourhood(g, 'shop')!;
+    expect([...n.nodes].sort()).toEqual(['b', 'c', 'shop/cron', 'shop/db', 'shop/web']);
+    expect(n.edges.size).toBe(g.edges.length);
+  });
+});
+
+describe('bySecurity', () => {
+  it('sums rows per security, both always there', () => {
+    const rows = [
+      { kind: 'mtls' as const, rate: 2 },
+      { kind: 'mtls' as const, rate: 3 },
+    ];
+    expect(bySecurity(rows)).toEqual({ mtls: 5, 'no-mtls': 0 });
   });
 });

@@ -6,6 +6,7 @@ import {
   namespaceMeshState,
   namespaceOf,
   podMeshState,
+  podMode,
   proxyContainer,
   resolveWaypoint,
   waypointCoverage,
@@ -886,6 +887,24 @@ describe('istioInfraRole', () => {
   it('does not claim ordinary application pods', () => {
     expect(istioInfraRole(asObj(pod('reviews')))).toBeUndefined();
     expect(istioInfraRole(asObj(pod('orders')))).toBeUndefined();
+  });
+});
+
+describe('podMode', () => {
+  const plain = (spec: any, annotations = {}) =>
+    asObj({ metadata: { name: 'p', namespace: 'apps', annotations }, spec });
+
+  it('names a waypoint or a gateway, which run an istio-proxy container, before a sidecar', () => {
+    expect(podMode(asObj(pod('waypoint')))).toBe('waypoint proxy');
+    expect(podMode(asObj(pod('ztunnel')))).toBe('Istio ztunnel');
+  });
+
+  it('tells a sidecar, a native sidecar, ambient and the rest apart', () => {
+    expect(podMode(plain({ containers: [{ name: 'istio-proxy' }] }))).toBe('sidecar');
+    const native = { initContainers: [{ name: 'istio-proxy', restartPolicy: 'Always' }] };
+    expect(podMode(plain(native))).toBe('sidecar');
+    expect(podMode(asObj(pod('orders')))).toBe('ambient');
+    expect(podMode(plain({ containers: [{ name: 'app' }] }))).toBe('not in the mesh');
   });
 });
 

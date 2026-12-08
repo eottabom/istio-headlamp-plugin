@@ -49,40 +49,48 @@ export const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 export const anyOf = (values: string[]) =>
   esc(values.map(v => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'));
 
+/** Selectors to read: `inner` gets the label matchers each selector adds. */
+type Scope = (inner: (matchers: string) => string) => string;
+
 /**
- * `inner` for every flow, or for the flows that start or end in one of `namespaces`:
- * two selectors joined with `or`, which drops the series both return.
+ * Every flow, or the flows that start or end in one of `namespaces`: two selectors
+ * joined with `or`, which drops the series both return.
  */
-function scoped(namespaces: string[], inner: (matchers: string) => string): string {
-  if (!namespaces.length) return inner('');
-  const ns = anyOf(namespaces);
-  return (
-    `(${inner(`, source_workload_namespace=~"${ns}"`)} or ` +
-    `${inner(`, destination_workload_namespace=~"${ns}"`)})`
-  );
-}
+const scoped =
+  (namespaces: string[]): Scope =>
+  inner => {
+    if (!namespaces.length) return inner('');
+    const ns = anyOf(namespaces);
+    return (
+      `(${inner(`, source_workload_namespace=~"${ns}"`)} or ` +
+      `${inner(`, destination_workload_namespace=~"${ns}"`)})`
+    );
+  };
 
 /** One reporter's bytes per second, per workload pair and policy, each metric tagged. */
-function reported(reporter: string, window: Window, namespaces: string[]): string {
+function reported(reporter: string, window: string, scope: Scope): string {
   const by = `${WL}, ${APPS}, connection_security_policy`;
   const one = (metric: string) =>
-    `label_replace(${scoped(
-      namespaces,
+    `label_replace(${scope(
       m => `sum by (${by}) (rate(${metric}{reporter="${reporter}"${m}}[${window}]))`
     )}, "m", "${metric}", "", "")`;
   return `(${BYTES.map(one).join(' or ')})`;
 }
 
-/** Destination reports, and source reports of the pairs no destination reports. */
-function flows(by: string, window: Window, namespaces: string[]): string {
-  const dst = reported('destination', window, namespaces);
-  const src = reported('source', window, namespaces);
-  return `sum by (${by}) (${dst} or (${src} unless on (${WL}) ${dst}))`;
+/**
+ * Destination reports, and source reports of the pairs no destination reports.
+ * `drop`, an `unless` clause, leaves out workload pairs before they are summed.
+ */
+function flows(by: string, window: string, scope: Scope, drop = ''): string {
+  const dst = reported('destination', window, scope);
+  const src = reported('source', window, scope);
+  const pairs = `${dst} or (${src} unless on (${WL}) ${dst})`;
+  return `sum by (${by}) (${drop ? `(${pairs}) ${drop}` : pairs})`;
 }
 
 /** Bytes per second between namespaces. */
 export function namespaceTrafficQuery(window: Window = DEFAULT_WINDOW): string {
-  return flows(`${NS}, connection_security_policy`, window, []);
+  return flows(`${NS}, connection_security_policy`, window, scoped([]));
 }
 
 /**
@@ -90,5 +98,97 @@ export function namespaceTrafficQuery(window: Window = DEFAULT_WINDOW): string {
  * peers in any namespace.
  */
 export function workloadTrafficQuery(namespaces: string[], window = DEFAULT_WINDOW): string {
-  return flows(`${WL}, ${APPS}, connection_security_policy`, window, namespaces);
+  return flows(`${WL}, ${APPS}, connection_security_policy`, window, scoped(namespaces));
+}
+
+/** The history of a node: the last 24 h, a point every 10 minutes. */
+export const HISTORY = { seconds: 24 * 3600, step: 600, window: '10m' } as const;
+
+/**
+ * The range of the history at `nowMs`, in seconds. On the step grid, as VictoriaMetrics
+ * moves a range onto it, and ending on the last step passed: a step ahead of now would
+ * give rate() part of its window, and Prometheus would still divide by all of it. The
+ * panel draws the map's rates as a point at now after it (withNow).
+ */
+export function historyRange(nowMs: number): { start: number; end: number; step: number } {
+  const end = Math.floor(nowMs / 1000 / HISTORY.step) * HISTORY.step;
+  return { start: end - HISTORY.seconds, end, step: HISTORY.step };
+}
+
+/** A node the history can be read for: a namespace, a workload or an app. */
+export interface HistoryTarget {
+  namespace: string;
+  workload?: string;
+  app?: string;
+  /**
+   * When the map reads only the flows of some namespaces and the node is outside them:
+   * those namespaces, the only peers the map shows it.
+   */
+  peers?: string[];
+}
+
+/**
+ * The matchers that pick the flows of `target` on one side, `source` or `destination`.
+ * Alone, the other end is kept to the target's peers, and a namespace leaves its own
+ * traffic out, as the map does not draw it.
+ */
+function endOf(target: HistoryTarget, side: 'source' | 'destination', alone = true): string {
+  const other = side === 'source' ? 'destination' : 'source';
+  const ns = `, ${side}_workload_namespace="${esc(target.namespace)}"`;
+  const peers =
+    alone && target.peers?.length ? `, ${other}_workload_namespace=~"${anyOf(target.peers)}"` : '';
+  if (target.workload) return `${ns}, ${side}_workload="${esc(target.workload)}"${peers}`;
+  if (target.app) return `${ns}, ${side}_app="${esc(target.app)}"${peers}`;
+  return alone ? `${ns}, ${other}_workload_namespace!="${esc(target.namespace)}"${peers}` : ns;
+}
+
+/**
+ * An `unless` that leaves out the flows whose `side` end is the workload or app
+ * `target` itself, such as replicas of a StatefulSet talking to each other: the map
+ * draws no edge from a node to itself. Two labels have to match together, so they are
+ * compared to a one-series vector holding them. A namespace has a matcher for it.
+ */
+function notItself(target: HistoryTarget, side: 'source' | 'destination'): string {
+  const name: [string, string] | null = target.workload
+    ? [`${side}_workload`, target.workload]
+    : target.app
+    ? [`${side}_app`, target.app]
+    : null;
+  if (!name) return '';
+  const labels: [string, string][] = [[`${side}_workload_namespace`, target.namespace], name];
+  const itself = labels.reduce(
+    (v, [label, value]) => `label_replace(${v}, "${label}", "${esc(value)}", "", "")`,
+    'vector(1)'
+  );
+  return `unless on (${labels.map(l => l[0]).join(', ')}) ${itself}`;
+}
+
+/**
+ * In and Out of a node per security policy, for a range query: one query, with a `dir`
+ * label, counted once as on the map.
+ */
+export function historyQuery(target: HistoryTarget): string {
+  const side = (dir: 'in' | 'out') => {
+    const [end, other] =
+      dir === 'in' ? (['destination', 'source'] as const) : (['source', 'destination'] as const);
+    const m = endOf(target, end);
+    const sum = flows(
+      'connection_security_policy',
+      HISTORY.window,
+      inner => inner(m),
+      notItself(target, other)
+    );
+    return `label_replace(${sum}, "dir", "${dir}", "", "")`;
+  };
+  return `${side('in')} or ${side('out')}`;
+}
+
+/**
+ * The flow from `from` to `to` per security policy, for a range query: what an edge
+ * carries, counted once as on the map, tagged as the In of `to`.
+ */
+export function flowHistoryQuery(from: HistoryTarget, to: HistoryTarget): string {
+  const m = endOf(from, 'source', false) + endOf(to, 'destination', false);
+  const sum = flows('connection_security_policy', HISTORY.window, inner => inner(m));
+  return `label_replace(${sum}, "dir", "in", "", "")`;
 }

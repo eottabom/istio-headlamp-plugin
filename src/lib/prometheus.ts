@@ -96,6 +96,7 @@ async function lookup(
     checked: detected.length,
     denied: failures.includes('denied'),
     failed: failures.includes('failed'),
+    answered: failures.some(f => f === null || f === 'missing'),
   };
   const results = await Promise.all([
     ...pluginProbe,
@@ -153,6 +154,27 @@ export async function promQuery(cluster: string, prefix: string, expr: string): 
     `${prefix}/api/v1/query?query=${encodeURIComponent(expr)}`,
     { cluster, timeout: 30_000 }
   );
+  if (body?.status !== 'success') throw new Error(body?.error ?? 'query failed');
+  return body.data?.result ?? [];
+}
+
+/** Range query, `start` and `end` in seconds; throws as promQuery does. */
+export async function promRangeQuery(
+  cluster: string,
+  prefix: string,
+  expr: string,
+  range: { start: number; end: number; step: number }
+): Promise<any[]> {
+  const params = new URLSearchParams({
+    query: expr,
+    start: String(range.start),
+    end: String(range.end),
+    step: String(range.step),
+  });
+  const body = await ApiProxy.clusterRequest(`${prefix}/api/v1/query_range?${params}`, {
+    cluster,
+    timeout: 30_000,
+  });
   if (body?.status !== 'success') throw new Error(body?.error ?? 'query failed');
   return body.data?.result ?? [];
 }

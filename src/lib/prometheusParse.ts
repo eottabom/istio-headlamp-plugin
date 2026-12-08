@@ -167,6 +167,8 @@ export interface Search {
   /** A Service read was refused (403), or failed another way; a 404 is a plain miss. */
   denied: boolean;
   failed: boolean;
+  /** At least one Service read answered, a 404 included: the search was partial at worst. */
+  answered: boolean;
 }
 
 /** A Service read that threw -> what it says about the search. */
@@ -184,7 +186,8 @@ export function searchText(s: Search): string {
       ? `${s.checked} of the ${s.found} services found`
       : `the ${s.found === 1 ? 'service' : `${s.found} services`} found`;
   const what = s.plugin ? `the Prometheus plugin's address and ${services}` : services;
-  const gaps = [s.denied && 'reading Services is not allowed', s.failed && 'a Service read failed'];
+  const refused = s.answered ? 'a Service read was not allowed' : 'reading Services is not allowed';
+  const gaps = [s.denied && refused, s.failed && 'a Service read failed'];
   const notes = gaps.filter(Boolean);
   return notes.length ? `${what} (${notes.join('; ')})` : what;
 }
@@ -232,16 +235,22 @@ export function pick(
 }
 
 /**
- * The candidates other than `chosen` that have Istio metrics too: a team's own
- * Prometheus may hold part of the traffic only, so the map names the others the viewer
- * can set instead.
+ * The Services other than the one of `chosen` that have Istio metrics too, each once: a
+ * team's own Prometheus may hold part of the traffic only, so the map names the others
+ * the viewer can set instead. Another port of the chosen Service is the same Prometheus.
  */
 export function othersWithMetrics(
   list: Candidate[],
   results: ProbeResult[],
   chosen: PrometheusEndpoint
 ): PrometheusEndpoint[] {
-  return list
-    .filter((c, i) => results[i] === 'ok' && endpointLabel(c.endpoint) !== endpointLabel(chosen))
-    .map(c => c.endpoint);
+  const service = (e: PrometheusEndpoint) => `${e.namespace}/${e.service}`;
+  const seen = new Set([service(chosen)]);
+  const others: PrometheusEndpoint[] = [];
+  list.forEach((c, i) => {
+    if (results[i] !== 'ok' || seen.has(service(c.endpoint))) return;
+    seen.add(service(c.endpoint));
+    others.push(c.endpoint);
+  });
+  return others;
 }

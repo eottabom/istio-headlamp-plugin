@@ -88,3 +88,72 @@ export function formatRate(bytesPerSec: number): string {
   }
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
+
+/**
+ * One point of a node's history: bytes per second with and without mTLS. Null when
+ * Prometheus has nothing for that time, so a chart leaves a gap.
+ */
+export interface HistoryPoint {
+  /** Milliseconds since the epoch. */
+  t: number;
+  mtls: number | null;
+  'no-mtls': number | null;
+}
+
+export interface History {
+  in: HistoryPoint[];
+  out: HistoryPoint[];
+}
+
+interface RangeSample {
+  metric?: Labels;
+  values?: [number, string][];
+}
+
+/**
+ * A range query of historyQuery -> the In and Out points of every step from `start` to
+ * `end` (seconds), oldest first. Policies other than mutual_tls add up into no-mtls; a
+ * security with no sample at a time Prometheus has others counts as 0.
+ */
+export function historyFromResult(
+  result: RangeSample[] | null | undefined,
+  range: { start: number; end: number; step: number }
+): History {
+  const sides = { in: new Map<number, HistoryPoint>(), out: new Map<number, HistoryPoint>() };
+  for (const s of result ?? []) {
+    const dir = s.metric?.dir;
+    if (dir !== 'in' && dir !== 'out') continue;
+    const security = s.metric?.connection_security_policy === 'mutual_tls' ? 'mtls' : 'no-mtls';
+    for (const [at, v] of s.values ?? []) {
+      const rate = Number(v);
+      if (!Number.isFinite(rate)) continue;
+      const point = sides[dir].get(at) ?? { t: at * 1000, mtls: 0, 'no-mtls': 0 };
+      point[security] = (point[security] ?? 0) + rate;
+      sides[dir].set(at, point);
+    }
+  }
+  const steps = (m: Map<number, HistoryPoint>) => {
+    const points: HistoryPoint[] = [];
+    for (let at = range.start; at <= range.end; at += range.step) {
+      points.push(m.get(at) ?? { t: at * 1000, mtls: null, 'no-mtls': null });
+    }
+    return points;
+  };
+  return { in: steps(sides.in), out: steps(sides.out) };
+}
+
+/**
+ * The points of a history and one more at `at` (milliseconds): the rates the map read
+ * for the same flows. The last step can be 10 minutes old, and a cluster a few minutes
+ * old has no step with traffic yet. Nothing is added when `at` is not after the last
+ * point.
+ */
+export function withNow(
+  points: HistoryPoint[],
+  at: number,
+  rates: { mtls: number; 'no-mtls': number }
+): HistoryPoint[] {
+  const last = points[points.length - 1];
+  if (last && at <= last.t) return points;
+  return [...points, { t: at, ...rates }];
+}

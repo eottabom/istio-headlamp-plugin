@@ -195,6 +195,16 @@ describe('pick', () => {
     expect(othersWithMetrics(list, ['ok', 'empty', 'empty'], list[0].endpoint)).toEqual([]);
   });
 
+  it('names each other Service once, and not the other ports of the one read', () => {
+    const on = (service: string, port: string): Candidate => ({
+      endpoint: { namespace: 'n', service, port, path: '' },
+      origin: 'detected',
+    });
+    const ports = [on('a', '9090'), on('a', '80'), on('b', '9090'), on('b', '80')];
+    const others = othersWithMetrics(ports, ['ok', 'ok', 'ok', 'ok'], ports[0].endpoint);
+    expect(others.map(e => `${e.service}:${e.port}`)).toEqual(['b:9090']);
+  });
+
   it("ranks the Prometheus plugin's address and the services found together", () => {
     const plugin: Candidate = { ...c('plugin'), origin: 'prometheus-plugin' };
     const both = [plugin, c('found')];
@@ -216,7 +226,14 @@ describe('the probe', () => {
 });
 
 describe('the search', () => {
-  const none = { plugin: false, found: 0, checked: 0, denied: false, failed: false };
+  const none = {
+    plugin: false,
+    found: 0,
+    checked: 0,
+    denied: false,
+    failed: false,
+    answered: true,
+  };
 
   it('tells a refused or failed Service read from a plain miss', () => {
     expect(readFailure({ status: 404 })).toBe('missing');
@@ -232,9 +249,9 @@ describe('the search', () => {
     );
     expect(searchText({ ...none, found: 1, checked: 1 })).toBe('the service found');
     expect(searchText({ ...none, found: 2, checked: 2, denied: true })).toBe(
-      'the 2 services found (reading Services is not allowed)'
+      'the 2 services found (a Service read was not allowed)'
     );
-    expect(searchText({ ...none, failed: true, denied: true })).toBe(
+    expect(searchText({ ...none, failed: true, denied: true, answered: false })).toBe(
       'no well-known service found (reading Services is not allowed; a Service read failed)'
     );
   });

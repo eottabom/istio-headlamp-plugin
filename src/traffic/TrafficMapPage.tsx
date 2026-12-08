@@ -52,19 +52,32 @@ import {
 import { SETTINGS_URL } from '../lib/settings';
 import {
   buildGraph,
+  bySecurity,
   defaultGroupBy,
+  drawnNode,
+  edgeFlows,
+  edgeFocus,
   EdgeKind,
   FOLD_OVER,
   GraphView,
   GroupBy,
+  historyTarget,
   levelOf,
   MIN_SHARE,
   neighbourhood,
+  nodeTraffic,
+  openedNamespace,
   structureKey,
   TrafficGraph,
 } from '../lib/trafficGraph';
 import { groupId, Layout, layoutGraph, NODE_H, NODE_W } from '../lib/trafficLayout';
-import { DEFAULT_WINDOW, Window, WINDOWS } from '../lib/trafficQuery';
+import {
+  DEFAULT_WINDOW,
+  flowHistoryQuery,
+  historyQuery,
+  Window,
+  WINDOWS,
+} from '../lib/trafficQuery';
 import { useCoveredList } from '../lib/useReadScope';
 import {
   EdgeData,
@@ -78,7 +91,10 @@ import {
   TrafficEdgeView,
   TrafficNodeView,
 } from './elements';
+import { HistoryChart } from './HistoryCharts';
+import { EdgeDetails, NodeDetails, useDetailsActivity, Workloads } from './TrafficDetails';
 import { useTrafficData } from './useTrafficData';
+import { useTrafficHistory } from './useTrafficHistory';
 
 const nodeTypes = { traffic: TrafficNodeView, group: NamespaceGroup };
 const edgeTypes = { traffic: TrafficEdgeView };
@@ -198,11 +214,17 @@ const settingLink = (
   </Link>
 );
 
-/** Why no well-known Prometheus was found: none there, or the search could not finish. */
+/**
+ * Why no well-known Prometheus was found: none there, or the search was partial or could
+ * not run.
+ */
 function unsetText(search: Search): string {
   const lead = 'The map reads Istio metrics from a Prometheus-compatible service. None is set';
-  if (search.denied) {
+  if (search.denied && !search.answered) {
     return `${lead}, and reading Services is not allowed, so no well-known one could be looked for: set its address.`;
+  }
+  if (search.denied) {
+    return `${lead}, and a Service read was not allowed, so the search was partial and found none: set its address.`;
   }
   if (search.failed) {
     return `${lead}, and a Service read failed, so the search did not finish: set its address or try again.`;
@@ -237,8 +259,9 @@ function SourceInfo({ prom, ms }: { prom: PrometheusState; ms?: number }) {
   if (prom.state !== 'ok') return null;
   const text = `Data: ${source(prom)}${ms ? `, read in ${ms} ms` : ''}.`;
   const others = prom.others?.length
-    ? `Also with Istio metrics: ${prom.others.map(endpointLabel).join(', ')}. ` +
-      'If it holds only part of the traffic, set the right one.'
+    ? `Also with Istio metrics, maybe the same Prometheus behind another Service: ` +
+      `${prom.others.map(endpointLabel).join(', ')}. ` +
+      'If the one read holds only part of the traffic, set the right one.'
     : '';
   return (
     <Tooltip
@@ -258,23 +281,23 @@ function SourceInfo({ prom, ms }: { prom: PrometheusState; ms?: number }) {
 }
 
 /**
- * The Deployments, StatefulSets and DaemonSets of one selected namespace, for the kind
- * shown above a workload's name.
+ * The Deployments, StatefulSets and DaemonSets of one selected namespace, by `ns/name`,
+ * for the kind shown above a workload's name.
  */
-function WorkloadKinds(props: {
+function WorkloadObjects(props: {
   namespace: string;
-  onChange: (namespace: string, kinds: Map<string, string>) => void;
+  onChange: (namespace: string, objects: Workloads) => void;
 }) {
   const { namespace, onChange } = props;
   const [deployments] = useCoveredList(K8s.ResourceClasses.Deployment, { namespace }).query;
   const [statefulSets] = useCoveredList(K8s.ResourceClasses.StatefulSet, { namespace }).query;
   const [daemonSets] = useCoveredList(K8s.ResourceClasses.DaemonSet, { namespace }).query;
   useEffect(() => {
-    const kinds = new Map<string, string>();
+    const objects: Workloads = new Map();
     for (const o of [...(deployments ?? []), ...(statefulSets ?? []), ...(daemonSets ?? [])]) {
-      kinds.set(`${namespace}/${o.metadata.name}`, o.kind);
+      objects.set(`${namespace}/${o.metadata.name}`, o);
     }
-    onChange(namespace, kinds);
+    onChange(namespace, objects);
   }, [deployments, statefulSets, daemonSets]);
   return null;
 }
@@ -312,10 +335,11 @@ function toFlow(
   graph: TrafficGraph,
   layout: Layout,
   selected: string | null,
-  kinds: Map<string, string>,
+  selectedEdge: string | null,
+  workloads: Workloads,
   theme: any
 ): { nodes: Node[]; edges: Edge[] } {
-  const near = neighbourhood(graph, selected);
+  const near = edgeFocus(graph, selectedEdge) ?? neighbourhood(graph, selected);
   const nodes: Node[] = [...layout.groups].map(([id, b]) => ({
     id,
     type: 'group',
@@ -330,7 +354,7 @@ function toFlow(
     const box = n.namespace ? layout.groups.get(groupId(n.namespace)) : undefined;
     const data: NodeData = {
       node: n,
-      objKind: kinds.get(n.id),
+      objKind: workloads.get(n.id)?.kind,
       faded: !!near && !near.nodes.has(n.id),
     };
     nodes.push({
@@ -399,12 +423,13 @@ function TrafficCanvas() {
   // Fold nodes opened by a double-click, until the namespaces change.
   const [unfolded, setUnfolded] = useState(new Set<string>());
   const [selected, setSelected] = useState<string | null>(null);
+  const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
   /*
    * Double-clicks are told from clicks by hand: the first click selects the node and
    * fades the others, and React Flow then loses the native double-click.
    */
   const lastClick = useRef<{ id: string; at: number } | null>(null);
-  const [kindsByNs, setKindsByNs] = useState<Record<string, Map<string, string>>>({});
+  const [objectsByNs, setObjectsByNs] = useState<Record<string, Workloads>>({});
 
   const view: GraphView = useMemo(
     () => ({
@@ -426,18 +451,104 @@ function TrafficCanvas() {
 
   useEffect(() => {
     setSelected(null);
+    setSelectedEdge(null);
     setUnfolded(new Set());
   }, [namespaces.join(',')]);
 
-  const kinds = useMemo(
-    () => new Map(namespaces.flatMap(ns => [...(kindsByNs[ns] ?? [])])),
-    [kindsByNs, namespaces]
+  const workloads: Workloads = useMemo(
+    () => new Map(namespaces.flatMap(ns => [...(objectsByNs[ns] ?? [])])),
+    [objectsByNs, namespaces]
   );
   const graph = useMemo(() => buildGraph(traffic.flows, view), [traffic.flows, view]);
   const layout = useStableLayout(graph);
   const { nodes, edges } = useMemo(
-    () => toFlow(graph, layout, selected, kinds, theme),
-    [graph, layout, selected, kinds, theme]
+    () => toFlow(graph, layout, selected, selectedEdge, workloads, theme),
+    [graph, layout, selected, selectedEdge, workloads, theme]
+  );
+  // A namespace box clicked stands for the namespace.
+  const selectedNode =
+    graph.nodes.find(n => n.id === selected) ??
+    (selected ? openedNamespace(graph, selected) ?? undefined : undefined);
+  // Read only while a node is selected; fold and outside nodes have none.
+  const target = selectedNode ? historyTarget(selectedNode, view) : null;
+  const edge = graph.edges.find(e => e.id === selectedEdge);
+  // An edge has a history when both its ends do (not fold or outside nodes).
+  const [from, to] = (edge ? [edge.source, edge.target] : []).map(id => {
+    const n = graph.nodes.find(x => x.id === id);
+    return n ? historyTarget(n, view) : null;
+  });
+  const edgeQuery = from && to ? flowHistoryQuery(from, to) : null;
+  const history = useTrafficHistory(
+    prom.state === 'ok' ? proxyPath(prom.endpoint) : null,
+    target ? historyQuery(target) : edgeQuery
+  );
+  const select = (id: string | null) => {
+    setSelected(id);
+    setSelectedEdge(null);
+  };
+  const unfold = (id: string) => {
+    select(null);
+    setUnfolded(prev => new Set(prev).add(id));
+  };
+  const nameOf = (id: string) => graph.nodes.find(n => n.id === id)?.name ?? id;
+  const nodeRates = selectedNode ? nodeTraffic(traffic.flows, view, selectedNode) : null;
+  // The charts end with the rates the map read, at the time it read them.
+  const now = (rows: { kind: EdgeKind; rate: number }[]) =>
+    traffic.at ? { at: traffic.at.getTime(), rates: bySecurity(rows) } : undefined;
+  useDetailsActivity(
+    selectedNode && nodeRates
+      ? {
+          title: selectedNode.name,
+          content: (
+            <NodeDetails
+              node={selectedNode}
+              traffic={nodeRates}
+              workloads={workloads}
+              onOpenNamespace={ns => setNamespaces([ns])}
+              onUnfold={unfold}
+              onLocate={peer => {
+                const id = drawnNode(graph, peer, selectedNode.id);
+                if (id) select(id);
+              }}
+              history={
+                target
+                  ? dir => (
+                      <HistoryChart
+                        history={history}
+                        dir={dir}
+                        kinds={shown}
+                        now={now(nodeRates[dir])}
+                      />
+                    )
+                  : undefined
+              }
+            />
+          ),
+        }
+      : edge
+      ? {
+          title: `${nameOf(edge.source)} → ${nameOf(edge.target)}`,
+          content: (
+            <EdgeDetails
+              edge={edge}
+              rows={edgeFlows(traffic.flows, view, graph, edge)}
+              workloads={workloads}
+              history={
+                edgeQuery ? (
+                  <HistoryChart
+                    history={history}
+                    dir="in"
+                    kinds={new Set([edge.kind])}
+                    now={now([edge])}
+                    label="Flow, last 24 h"
+                  />
+                ) : undefined
+              }
+            />
+          ),
+        }
+      : null,
+    () => select(null)
   );
 
   // Fit the view when the drawing changes, not when only the rates do.
@@ -455,10 +566,10 @@ function TrafficCanvas() {
       if (!next.delete(k)) next.add(k);
       return next;
     });
-  const selectedName = graph.nodes.find(n => n.id === selected)?.name;
+  const selectedName = selectedNode?.name;
   const nsText = `Namespace${namespaces.length > 1 ? 's' : ''} ${namespaces.join(', ')}`;
   const home = () => {
-    setSelected(null);
+    select(null);
     setNamespaces([]);
   };
 
@@ -469,10 +580,10 @@ function TrafficCanvas() {
       sx={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#00000002' }}
     >
       {namespaces.map(ns => (
-        <WorkloadKinds
+        <WorkloadObjects
           key={ns}
           namespace={ns}
-          onChange={(n, k) => setKindsByNs(prev => ({ ...prev, [n]: k }))}
+          onChange={(n, o) => setObjectsByNs(prev => ({ ...prev, [n]: o }))}
         />
       ))}
       <Box padding={2} pb={0} mb={1} display="flex" gap={1} alignItems="center" flexWrap="wrap">
@@ -545,18 +656,24 @@ function TrafficCanvas() {
           maxZoom={2}
           zoomOnDoubleClick={false}
           onNodeClick={(_e, n) => {
+            if (n.type === 'group') {
+              select((n.data as { label: string }).label);
+              return;
+            }
             if (n.type !== 'traffic') return;
             const now = Date.now();
             const double = lastClick.current?.id === n.id && now - lastClick.current.at < 400;
             lastClick.current = { id: n.id, at: now };
             const { node } = n.data as NodeData;
             if (double && node.kind === 'namespace') setNamespaces([node.id]);
-            else if (double && node.kind === 'fold') {
-              setSelected(null);
-              setUnfolded(prev => new Set(prev).add(node.id));
-            } else setSelected(n.id);
+            else if (double && node.kind === 'fold') unfold(node.id);
+            else select(n.id);
           }}
-          onPaneClick={() => setSelected(null)}
+          onEdgeClick={(_e, e) => {
+            setSelected(null);
+            setSelectedEdge(e.id);
+          }}
+          onPaneClick={() => select(null)}
           proOptions={{ hideAttribution: true }}
         >
           <Background variant={BackgroundVariant.Dots} color={theme.palette.divider} size={2} />
@@ -574,7 +691,7 @@ function TrafficCanvas() {
               )}
               {namespaces.length > 0 &&
                 (selectedName ? (
-                  <Link component="button" onClick={() => setSelected(null)}>
+                  <Link component="button" onClick={() => select(null)}>
                     {nsText}
                   </Link>
                 ) : (

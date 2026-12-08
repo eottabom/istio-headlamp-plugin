@@ -296,6 +296,14 @@ hidden (off by default). The map says how many flows these keep from being drawn
 Behind a waypoint, the map draws client -> waypoint -> service: waypoints' own
 reports are not read.
 
+Clicking a node opens a side panel: what it is, and its traffic In and Out, peer by
+peer, with the security of each flow, including the flows Fold and Hide keep off the
+map. For a namespace, workload or app, the panel also charts the last 24 h of In and
+Out, with and without mTLS, from one range query read when the node is selected: a
+point every 10 minutes, and a dot at the end for the rates the map read.
+Clicking an edge lists the flows it sums and, between two namespaces, workloads or
+apps, charts its last 24 h the same way.
+
 ## Compatibility
 
 - Headlamp v0.46 or later. Whether a list read everything a view needs is decided from how

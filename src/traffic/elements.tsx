@@ -209,7 +209,7 @@ const FrameLabel = styled('div')({
 export const NamespaceGroup = memo(({ data }: NodeProps) => {
   const { label } = data as { label: string };
   return (
-    <Frame>
+    <Frame style={{ cursor: 'pointer' }} title="Click to show the traffic of the whole namespace">
       <FrameLabel title={label}>
         {KubeIcon && <KubeIcon kind="Namespace" width="24px" height="24px" />}
         <Box sx={{ opacity: 0.8 }}>Namespace</Box>

@@ -502,6 +502,19 @@ export function istioInfraRole(pod: KubeObject | undefined | null): string | und
   return undefined;
 }
 
+/**
+ * How a pod is in the mesh, in the Traffic Map's panel, from the pod alone: its Istio
+ * role first (a waypoint or a gateway runs an `istio-proxy` container too), then a
+ * sidecar, then ambient once Istio has enrolled it.
+ */
+export function podMode(pod: KubeObject): string {
+  const infra = istioInfraRole(pod);
+  if (infra) return infra;
+  if (proxyContainer(pod)) return 'sidecar';
+  if (annotationsOf(pod)?.[AMBIENT_REDIRECTION] === 'enabled') return 'ambient';
+  return 'not in the mesh';
+}
+
 /** A waypoint is a Gateway whose class is `istio-waypoint`. */
 export function isWaypoint(gateway: KubeObject | undefined | null): boolean {
   return (gateway?.jsonData as any)?.spec?.gatewayClassName === WAYPOINT_GATEWAY_CLASS;

@@ -8,7 +8,7 @@
  * The webhooks' own namespace selectors are the authority.
  */
 
-import { isRunningIstiod } from './controlPlaneParse';
+import { isRunningIstiod, istiodAnswers, istiodUnavailable } from './controlPlaneParse';
 
 export interface LabelSelectorRequirement {
   key: string;
@@ -81,24 +81,52 @@ export interface NamespaceInjector {
   failurePolicy?: string;
   /** Whether a running istiod is behind `service`; see `injectorsWithBackends`. */
   serving?: InjectorServing;
-  /** The istiod Deployments behind `service`, `namespace/name`, when every one is scaled to zero. */
+  /**
+   * With `stopped`, the istiod Deployments behind `service`, `namespace/name`:
+   * each scaled to zero, or running but not available (`istiodUnavailable`).
+   */
   stoppedIstiods?: string[];
+  /**
+   * Of `stoppedIstiods`, those that run but are not available. The
+   * others are scaled to zero.
+   */
+  unavailableIstiods?: UnavailableIstiod[];
+}
+
+/** A stopped istiod that runs but is not available (`istiodUnavailable`). */
+export interface UnavailableIstiod {
+  /** `namespace/name` */
+  istiod: string;
+  /**
+   * Why, when the Deployment says (`istiodUnavailable`): e.g. `FailedCreate`
+   * when Pods cannot be created, `MinimumReplicasUnavailable` otherwise.
+   */
+  reason?: string;
 }
 
 /**
- * - `served`: a running istiod (`isRunningIstiod`), or a ready endpoint, is
- *   behind the Service.
- * - `stopped`: every istiod Deployment behind it is scaled to zero and the
- *   Service has no endpoint left, so the call fails.
+ * - `served`: a running istiod (`isRunningIstiod`) with a ready Pod
+ *   (`istiodAnswers`), or a ready endpoint, is behind the Service.
+ * - `stopped`: every istiod Deployment behind it is scaled to zero or has
+ *   no ready Pod, and the Service has no ready or still serving endpoint
+ *   for the webhook's port, so the call fails.
  * - `unknown`: cannot be told from what is installed (a `url` webhook, a
  *   Service without a selector, istiod Deployment or the webhook's port,
- *   endpoints none of which is ready), and the verdict stays as the
- *   selectors give it.
+ *   or unready endpoints with every istiod scaled to zero), and the verdict
+ *   stays as the selectors give it.
+ * - `inconclusive`: no Pod is ready, but a terminating endpoint still
+ *   serves, so the call may or may not be answered.
  * - `pending`: a list it needs has not answered yet.
  * - `unreadable`: a list it needs failed for the Service's cluster and
  *   namespace, usually 403.
  */
-export type InjectorServing = 'served' | 'stopped' | 'unknown' | 'pending' | 'unreadable';
+export type InjectorServing =
+  | 'served'
+  | 'stopped'
+  | 'unknown'
+  | 'inconclusive'
+  | 'pending'
+  | 'unreadable';
 
 /** The `objectSelector` the istiod chart gives its namespace injectors. */
 const OPT_OUT_KEY = 'sidecar.istio.io/inject';
@@ -190,10 +218,10 @@ const SERVICE_NAME_LABEL = 'kubernetes.io/service-name';
  * (`istio: pilot`, or `istio.io/rev` for a revision), so the Deployments
  * whose Pod template matches the Service's selector are the ones behind it.
  * Other Pods can carry the same labels, so the Service's EndpointSlices
- * have the last word: `stopped` only when there are such Deployments, every
- * one is scaled to zero with no Pods left, and no endpoint is left for the
- * Service port the webhook calls either. Slices for its other ports (xDS,
- * monitoring) say nothing about that one.
+ * have the last word: `stopped` only when there are such Deployments, none
+ * with a ready Pod (`istiodAnswers`), and no ready or still serving
+ * endpoint is left for the Service port the webhook calls either. Slices for its other ports (xDS, monitoring)
+ * say nothing about that one.
  * Each injector is judged from its own cluster and namespace, so a list
  * that failed elsewhere does not hide the answer.
  */
@@ -239,7 +267,8 @@ export function injectorsWithBackends(
         selectorMatches({ matchLabels: selector }, d.jsonData?.spec?.template?.metadata?.labels)
     );
     if (behind.length === 0) return judged('unknown');
-    if (behind.some(isRunningIstiod)) return judged('served');
+    const running = behind.filter(isRunningIstiod);
+    if (running.some(istiodAnswers)) return judged('served');
 
     // An EndpointSlice names a Service port by its name, `""` for a lone
     // unnamed one. Without that port the API server cannot resolve the call
@@ -259,17 +288,193 @@ export function injectorsWithBackends(
             p => (p?.name ?? '') === (port.name ?? '')
           )
       )
-      .flatMap(s => (s.jsonData?.endpoints ?? []) as { conditions?: { ready?: boolean } }[]);
-    // A Pod outside these Deployments answers the call. Endpoints that are
-    // all unready may still become ready, so neither way is claimed.
+      .flatMap(
+        s =>
+          (s.jsonData?.endpoints ?? []) as {
+            conditions?: { ready?: boolean; serving?: boolean; terminating?: boolean };
+          }[]
+      );
+    // A ready endpoint answers the call: a Pod outside these Deployments,
+    // or one whose readiness the Deployment status has not caught up with.
+    // Unready endpoints with every istiod scaled to zero may still become
+    // ready, so neither way is claimed; a running istiod with no ready Pod
+    // is the one they belong to, and the call fails until it recovers. The
+    // API server calls the Service's ClusterIP, or with aggregator routing
+    // a ready endpoint (`ResolveEndpoint`, k8s.io/apiserver
+    // pkg/util/proxy/proxy.go), so with none ready the call fails. Measured
+    // on Kubernetes 1.37.0, every Pod in CrashLoopBackOff: Pod creation in
+    // the namespace failed with `failed calling webhook`, by a timeout or a
+    // refused connection.
     if (endpoints.some(e => e?.conditions?.ready !== false)) return judged('served');
-    if (endpoints.length > 0) return judged('unknown');
+    if (endpoints.length > 0 && running.length === 0) return judged('unknown');
+    // A deleted or evicted Pod still serves while it terminates: kube-proxy
+    // sends a ClusterIP to such an endpoint when none is ready
+    // (pkg/proxy/topology.go), and after SIGTERM istiod may keep its
+    // webhook port open for up to `shutdownDuration` (10s by default,
+    // pilot/cmd/pilot-discovery/app/cmd.go) while it drains
+    // (pilot/pkg/bootstrap/server.go). The call may still be answered, or
+    // fail where it goes to a ready endpoint only, so it is not known.
+    if (
+      endpoints.some(e => e?.conditions?.serving === true && e?.conditions?.terminating === true)
+    ) {
+      return judged('inconclusive');
+    }
+    const name = (d: BackendObject) => `${service.namespace}/${d.metadata.name}`;
+    // One scaled to zero with Pods left that are not ready counts as scaled
+    // to zero: that is what it is meant to be.
+    const unavailable = running.flatMap(d => {
+      const why = istiodUnavailable(d);
+      return why ? [{ istiod: name(d), ...why }] : [];
+    });
     return {
       ...injector,
       serving: 'stopped',
-      stoppedIstiods: behind.map(d => `${service.namespace}/${d.metadata.name}`).sort(),
+      stoppedIstiods: behind.map(name).sort(),
+      ...(unavailable.length > 0
+        ? { unavailableIstiods: unavailable.sort((a, b) => a.istiod.localeCompare(b.istiod)) }
+        : {}),
     };
   });
+}
+
+/** How stopped istiods are down: all scaled to zero, all not available, or some of each. */
+export type StoppedHow = 'scaled-to-zero' | 'unavailable' | 'mixed';
+
+export function stoppedHow(istiods: string[], unavailable: UnavailableIstiod[] = []): StoppedHow {
+  const down = istiods.map(istiod => unavailable.some(u => u.istiod === istiod));
+  if (!down.some(Boolean)) return 'scaled-to-zero';
+  return down.every(Boolean) ? 'unavailable' : 'mixed';
+}
+
+/** `StoppedHow` in words, after `is` or `are`. */
+export function stoppedHowText(how: StoppedHow): string {
+  switch (how) {
+    case 'scaled-to-zero':
+      return 'scaled to zero';
+    case 'unavailable':
+      return 'not available';
+    default:
+      return 'scaled to zero or not available';
+  }
+}
+
+/**
+ * `count` stopped istiods without their names, as a noun phrase:
+ * `an istiod scaled to zero`, `istiods that are not available`.
+ */
+export function stoppedIstiodsNoun(how: StoppedHow, count: number): string {
+  const one = count === 1;
+  const noun = one ? 'an istiod' : 'istiods';
+  return how === 'scaled-to-zero'
+    ? `${noun} scaled to zero`
+    : `${noun} that ${one ? 'is' : 'are'} ${stoppedHowText(how)}`;
+}
+
+/** Stopped istiods that are down the same way. */
+export interface StoppedIstiodGroup {
+  istiods: string[];
+  /** Meant to run with no ready Pod (`istiodUnavailable`); otherwise scaled to zero. */
+  unavailable: boolean;
+  /** With `unavailable`, the Deployment's reason (`istiodUnavailable`), when it gives one. */
+  reason?: string;
+}
+
+/**
+ * The stopped istiods grouped by how they are down: those scaled to zero
+ * first, then those not available by reason, each group sorted.
+ */
+export function stoppedIstiodGroups(
+  istiods: string[],
+  unavailable: UnavailableIstiod[] = []
+): StoppedIstiodGroup[] {
+  const groups: StoppedIstiodGroup[] = [];
+  for (const istiod of [...new Set(istiods)].sort()) {
+    const down = unavailable.find(u => u.istiod === istiod);
+    const group = groups.find(g => g.unavailable === !!down && g.reason === down?.reason);
+    if (group) group.istiods.push(istiod);
+    else
+      groups.push({
+        istiods: [istiod],
+        unavailable: !!down,
+        ...(down?.reason ? { reason: down.reason } : {}),
+      });
+  }
+  return groups.sort(
+    (a, b) =>
+      Number(a.unavailable) - Number(b.unavailable) ||
+      (a.reason ?? '').localeCompare(b.reason ?? '')
+  );
+}
+
+/**
+ * A group's state in words: `scaled to zero`, or `not available (<reason>)`,
+ * where an istiod not available has no ready Pod, which stands in for a
+ * reason the Deployment does not give.
+ */
+export function stoppedGroupText(group: StoppedIstiodGroup): string {
+  if (!group.unavailable) return 'scaled to zero';
+  return `not available (${group.reason ?? 'no Pod ready'})`;
+}
+
+/**
+ * Each group as the text before its names, the names, and the text after,
+ * so a page can set the names apart: the pieces of `stoppedIstiodsText`.
+ */
+export function stoppedIstiodsParts(
+  groups: StoppedIstiodGroup[]
+): { before: string; istiods: string; after: string }[] {
+  return groups.map((group, i) => ({
+    before: groupSeparator(i, groups.length),
+    istiods: group.istiods.join(', '),
+    after: `, which ${group.istiods.length === 1 ? 'is' : 'are'} ${stoppedGroupText(group)}`,
+  }));
+}
+
+/**
+ * The groups as a clause: `a, b, which are scaled to zero, and c, which is
+ * not available (MinimumReplicasUnavailable)`.
+ */
+export function stoppedIstiodsText(groups: StoppedIstiodGroup[]): string {
+  return stoppedIstiodsParts(groups)
+    .map(part => part.before + part.istiods + part.after)
+    .join('');
+}
+
+/**
+ * What comes before group `i` of `count`: `, and ` between two, and
+ * semicolons between more, whose names already hold commas.
+ */
+export function groupSeparator(i: number, count: number): string {
+  if (i === 0) return '';
+  if (count === 2) return ', and ';
+  return i === count - 1 ? '; and ' : '; ';
+}
+
+/**
+ * What becomes of the sidecars connected to the stopped istiods, as a
+ * clause. One scaled to zero has no Pod to push configuration; one not
+ * available may still push from a Pod that only fails its readiness probe.
+ */
+export function stoppedUpdatesClause(how: StoppedHow, count: number): string {
+  return `the sidecars connected to ${count === 1 ? 'that istiod' : 'those istiods'} ${
+    how === 'scaled-to-zero' ? 'get' : 'may get'
+  } no configuration updates`;
+}
+
+/**
+ * What to do about the stopped istiods, as a sentence: scale them up,
+ * or check why none of their Pods is ready; or relabel.
+ */
+export function stoppedRemedy(how: StoppedHow, count: number): string {
+  const one = count === 1;
+  const fix = {
+    'scaled-to-zero': `Scale ${one ? 'it' : 'them'} up`,
+    unavailable: `Check ${
+      one ? "its Deployment's" : "their Deployments'"
+    } events and pods to see why no pod is ready`,
+    mixed: 'Scale up or repair them',
+  }[how];
+  return `${fix}, or relabel the namespace for a revision whose istiod is available.`;
 }
 
 /**
@@ -378,6 +583,28 @@ export function rejectedPods(injectors: NamespaceInjector[]): RejectedPods {
   };
 }
 
+/**
+ * Of the injectors that select a namespace, none rejecting Pods, the
+ * stopped ones that a working injector may not stand in for: their new
+ * Pods may start without a sidecar. A working injector stands in for one
+ * when it is called for every Pod, every Pod not opted out (the chart's),
+ * or the same `objectSelector`; which Pods other selectors share is not
+ * worked out.
+ */
+export function stoppedInjectorsLeftOpen(selecting: NamespaceInjector[]): NamespaceInjector[] {
+  const working = selecting.filter(injector => injector.serving !== 'stopped');
+  const standsIn = (w: NamespaceInjector, stopped: NamespaceInjector) =>
+    isEmptySelector(w.objectSelector) ||
+    isOptOutSelector(w.objectSelector) ||
+    (!isEmptySelector(stopped.objectSelector) &&
+      selectorText(w.objectSelector!) === selectorText(stopped.objectSelector!));
+  return working.length === 0
+    ? []
+    : selecting.filter(
+        injector => injector.serving === 'stopped' && !working.some(w => standsIn(w, injector))
+      );
+}
+
 function isEmptySelector(selector: LabelSelector | null | undefined): boolean {
   return (
     !selector ||
@@ -422,16 +649,35 @@ export function selectorText(selector: LabelSelector): string {
 
 /**
  * Whether the injectors called for a Pod leave its fate open because the
- * istiod behind one could not be read (`unreadable`): one that fails closed
- * may reject the Pod, and one that fails open matters only when no other
- * is left to inject it. A check still `pending` keeps the selectors' verdict.
+ * istiod behind one could not be read (`unreadable`) or may not answer
+ * (`inconclusive`): one that fails closed may reject the Pod, and one that
+ * fails open matters only when no other is left to inject it. A check
+ * still `pending` keeps the selectors' verdict.
  */
 export function injectorsUnconfirmed(injectors: NamespaceInjector[]): boolean {
-  const unreadable = injectors.filter(injector => injector.serving === 'unreadable');
-  if (unreadable.some(injector => injector.failurePolicy !== 'Ignore')) return true;
+  const open = (injector: NamespaceInjector) =>
+    injector.serving === 'unreadable' || injector.serving === 'inconclusive';
+  const unconfirmed = injectors.filter(open);
+  if (unconfirmed.some(injector => injector.failurePolicy !== 'Ignore')) return true;
   return (
-    unreadable.length > 0 &&
-    injectors.every(injector => injector.serving === 'stopped' || injector.serving === 'unreadable')
+    unconfirmed.length > 0 &&
+    injectors.every(injector => injector.serving === 'stopped' || open(injector))
+  );
+}
+
+/**
+ * The injectors called for a Pod: those that select its namespace and
+ * whose `objectSelector` matches its labels. `podInjection` judges from
+ * these, and its reasons name their istiods.
+ */
+export function calledInjectors(
+  namespaceLabels: Record<string, string> | null | undefined,
+  podLabels: Record<string, string> | null | undefined,
+  cluster: string | undefined,
+  state: InjectorState | null | undefined
+): NamespaceInjector[] {
+  return selectingInjectors(namespaceLabels, cluster, state).filter(injector =>
+    selectorMatches(injector.objectSelector, podLabels)
   );
 }
 
@@ -458,7 +704,7 @@ export function podInjection(
 ): PodInjection | undefined {
   if (!state || state.loading) return undefined;
   const selecting = selectingInjectors(namespaceLabels, cluster, state);
-  const called = selecting.filter(injector => selectorMatches(injector.objectSelector, podLabels));
+  const called = calledInjectors(namespaceLabels, podLabels, cluster, state);
   if (called.some(rejectsPods)) return 'rejected';
   if (injectorsUnconfirmed(called)) return 'unchecked';
   if (called.some(injector => injector.serving !== 'stopped')) return undefined;

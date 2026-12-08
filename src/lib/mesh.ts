@@ -1,14 +1,23 @@
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import {
+  calledInjectors,
   injectionCheck,
   InjectorState,
   injectorsUnconfirmed,
+  NamespaceInjector,
   PodInjection,
   podInjection,
   RejectedPods,
   rejectedPods,
   rejectsPods,
   selectingInjectors,
+  stoppedHow,
+  stoppedHowText,
+  stoppedInjectorsLeftOpen,
+  stoppedIstiodGroups,
+  stoppedIstiodsNoun,
+  stoppedIstiodsText,
+  UnavailableIstiod,
 } from './injectionParse';
 import {
   AMBIENT_REDIRECTION,
@@ -49,10 +58,16 @@ export interface MeshState {
   injectorMissing?: boolean;
   /**
    * The labels ask for injection and an injector selects the namespace, but
-   * every istiod behind it is scaled to zero. Lists those istiods,
-   * `namespace/name`; `injectorEffect` says what happens to new pods.
+   * every istiod behind it is scaled to zero or has no ready Pod.
+   * Lists those istiods, `namespace/name`; `injectorEffect` says what
+   * happens to new pods.
    */
   injectorStopped?: string[];
+  /**
+   * Of `injectorStopped`, those meant to run with no ready Pod, with the
+   * Deployment's reason; the others are scaled to zero.
+   */
+  injectorUnavailable?: UnavailableIstiod[];
   /**
    * With `injectorStopped`, what happens to new pods, as a clause: which ones
    * are rejected, or that they start without a sidecar.
@@ -61,7 +76,7 @@ export interface MeshState {
   /** With `injectorStopped`, how many injectors that select the namespace call those istiods. */
   injectorStoppedWebhooks?: number;
   /**
-   * An injector selects the namespace, but whether an istiod runs behind it
+   * An injector selects the namespace, but whether an istiod is available behind it
    * could not be read for its cluster and namespace, so it may be one that
    * rejects new pods or leaves them without a sidecar.
    */
@@ -166,28 +181,16 @@ export function namespaceMeshState(
       const selecting = selectingInjectors(labels, ns.cluster, injectors);
       const rejecting = selecting.filter(rejectsPods);
       const calling = rejecting.length ? rejecting : selecting;
-      const stopped = [
-        ...new Set(calling.flatMap(injector => injector.stoppedIstiods ?? [])),
-      ].sort();
       const one = calling.length === 1;
-      const effect = rejecting.length
-        ? rejectedPodsClause(rejectedPods(rejecting), one)
-        : `new pods start without a sidecar, as ${
-            one ? 'its webhook ignores' : 'their webhooks ignore'
-          } the failure (failurePolicy: Ignore)`;
-      return {
-        mode: 'sidecar',
-        reason: `${reason}, but ${
-          one ? 'a sidecar injector that selects it calls' : 'sidecar injectors that select it call'
-        } ${stopped.join(', ')}, which ${
-          stopped.length === 1 ? 'is' : 'are'
-        } scaled to zero, so ${effect}`,
-        revision: rev,
-        injectorStopped: stopped,
-        injectorEffect: effect,
-        injectorStoppedWebhooks: calling.length,
-        ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
-      };
+      return injectorDown(
+        reason,
+        rev,
+        dataplane,
+        calling,
+        rejecting.length
+          ? rejectedPodsClause(rejectedPods(rejecting), one)
+          : `new pods start without a sidecar, as ${ignoresFailure(one)}`
+      );
     }
     case 'unverified':
       return {
@@ -198,14 +201,38 @@ export function namespaceMeshState(
         ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
       };
     default: {
+      const selecting = selectingInjectors(labels, ns.cluster, injectors);
       // Whether an istiod runs behind a selecting injector could not be read
       // for its cluster and namespace, so it may be one that rejects pods,
       // or the only one there is.
-      const unchecked = injectorsUnconfirmed(selectingInjectors(labels, ns.cluster, injectors));
+      const unchecked = injectorsUnconfirmed(selecting);
+      // Another injector works, but it may not be called for every pod a
+      // stopped one that fails open is called for.
+      const open = unchecked ? [] : stoppedInjectorsLeftOpen(selecting);
+      if (open.length > 0) {
+        const one = open.length === 1;
+        const picked = rejectedPods(open);
+        const shown = picked === 'all' ? [] : picked.selectors;
+        return injectorDown(
+          reason,
+          rev,
+          dataplane,
+          open,
+          `new pods ${
+            shown.length
+              ? `${one ? 'its objectSelector picks' : 'their objectSelectors pick'} (${shown.join(
+                  '; '
+                )}) and `
+              : 'that '
+          }no other sidecar injector is called for, if any, start without a sidecar, as ${ignoresFailure(
+            one
+          )}`
+        );
+      }
       return {
         mode: 'sidecar',
         reason: unchecked
-          ? `${reason} (whether a sidecar injector's istiod runs could not be checked)`
+          ? `${reason} (whether a sidecar injector's istiod is available could not be checked)`
           : reason,
         revision: rev,
         ...(unchecked ? { injectorUnchecked: true } : {}),
@@ -213,6 +240,48 @@ export function namespaceMeshState(
       };
     }
   }
+}
+
+/**
+ * A sidecar namespace whose `calling` injectors call stopped istiods,
+ * with `effect` on its new pods.
+ */
+function injectorDown(
+  reason: string,
+  revision: string | undefined,
+  dataplane: string | undefined,
+  calling: NamespaceInjector[],
+  effect: string
+): MeshState {
+  const stopped = [...new Set(calling.flatMap(injector => injector.stoppedIstiods ?? []))].sort();
+  const unavailable = unavailableOf(calling);
+  const one = calling.length === 1;
+  return {
+    mode: 'sidecar',
+    reason: `${reason}, but ${
+      one ? 'a sidecar injector that selects it calls' : 'sidecar injectors that select it call'
+    } ${stoppedIstiodsText(stoppedIstiodGroups(stopped, unavailable))}, so ${effect}`,
+    revision,
+    injectorStopped: stopped,
+    ...(unavailable.length > 0 ? { injectorUnavailable: unavailable } : {}),
+    injectorEffect: effect,
+    injectorStoppedWebhooks: calling.length,
+    ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
+  };
+}
+
+function ignoresFailure(one: boolean): string {
+  return `${
+    one ? 'its webhook ignores' : 'their webhooks ignore'
+  } the failure (failurePolicy: Ignore)`;
+}
+
+/** The istiods of these stopped injectors meant to run with no ready Pod, once each. */
+function unavailableOf(injectors: NamespaceInjector[]): UnavailableIstiod[] {
+  const all = injectors.flatMap(injector => injector.unavailableIstiods ?? []);
+  return all
+    .filter((u, i) => all.findIndex(v => v.istiod === u.istiod) === i)
+    .sort((a, b) => a.istiod.localeCompare(b.istiod));
 }
 
 /**
@@ -242,18 +311,36 @@ function rejectedPodsClause(pods: RejectedPods, one: boolean): string {
  * What a restart does to a pod without a sidecar, as a clause, where the
  * injectors' `objectSelector` or a stopped istiod decides it: the
  * webhooks read the pod's own labels, so this can differ from the
- * namespace's verdict. Undefined when a restart would inject a sidecar.
+ * namespace's verdict. `stopped` are the stopped injectors the outcome
+ * comes from, which say how their istiods are down. Undefined when a
+ * restart would inject a sidecar.
  */
-function restartClause(outcome: PodInjection | undefined): string | undefined {
+function restartClause(
+  outcome: PodInjection | undefined,
+  stopped: NamespaceInjector[]
+): string | undefined {
+  const istiods = [...new Set(stopped.flatMap(injector => injector.stoppedIstiods ?? []))];
+  const how = stoppedHow(istiods, unavailableOf(stopped));
   switch (outcome) {
     case 'rejected':
-      return "a restarted pod would be rejected while a sidecar injector's istiod is scaled to zero";
+      return istiods.length === 1
+        ? `a restarted pod would be rejected while a sidecar injector's istiod is ${stoppedHowText(
+            how
+          )}`
+        : `a restarted pod would be rejected while the istiods ${
+            stopped.length === 1
+              ? 'that its rejecting sidecar injector calls'
+              : 'that the sidecar injectors rejecting it call'
+          } are ${stoppedHowText(how)}`;
     case 'uninjected':
-      return 'a restarted pod would start without a sidecar: each sidecar injector called for it ignores the failure of an istiod scaled to zero';
+      return `a restarted pod would start without a sidecar: each sidecar injector called for it ignores the failure of ${stoppedIstiodsNoun(
+        how,
+        istiods.length
+      )}`;
     case 'not-called':
       return "a restart would not add a sidecar: no sidecar injector's object selector matches this pod's labels";
     case 'unchecked':
-      return "a restart may not add a sidecar, or may be rejected: whether a sidecar injector's istiod runs could not be checked";
+      return "a restart may not add a sidecar, or may be rejected: whether a sidecar injector's istiod is available could not be checked";
     default:
       return undefined;
   }
@@ -336,7 +423,13 @@ export function podMeshState(
   // a sidecar. The labels say the same with no ztunnel installed, so the pod
   // counts as ambient only once Istio has marked it enrolled.
   const outcome = podInjection(labelsOf(namespace), labels, namespace?.cluster, injectors);
-  const restartReason = restartClause(outcome);
+  // The stopped injectors called for this pod: those that reject it, or
+  // all of them when each ignores the failure.
+  const called = calledInjectors(labelsOf(namespace), labels, namespace?.cluster, injectors);
+  const restartReason = restartClause(
+    outcome,
+    outcome === 'rejected' ? called.filter(rejectsPods) : called
+  );
   // The API server reads only labels; the annotation is read by istiod,
   // which is not reached when its webhook fails.
   const optedOut = injectionOptedOut(labels, annotations);

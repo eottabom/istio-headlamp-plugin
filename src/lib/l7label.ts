@@ -1,3 +1,4 @@
+import { stoppedIstiodsNoun, stoppedUpdatesClause } from './injectionParse';
 import { L7Coverage } from './l7decision';
 
 /**
@@ -26,8 +27,16 @@ export function enforcementLabel(coverage: L7Coverage): EnforcementLabel {
       }
       // No running istiod sends the sidecars this policy, and new pods get
       // none; existing sidecars may hold it from before, which is not known.
+      // An istiod that runs but is not available is not stopped: say so.
       if (coverage.injectorStopped) {
-        return { label: `${layer} — sidecars, injector stopped`, color: 'warning' };
+        return {
+          label: `${layer} — sidecars, injector ${
+            (coverage.injectorDown?.how ?? 'scaled-to-zero') === 'scaled-to-zero'
+              ? 'stopped'
+              : 'unavailable'
+          }`,
+          color: 'warning',
+        };
       }
       // The injector may be one that stopped: as unconfirmed as the above.
       if (coverage.injectorUnchecked) {
@@ -104,12 +113,28 @@ function sidecarEnforcement(coverage: Extract<L7Coverage, { state: 'sidecar' }>)
     return 'Sidecar enforcement could not be verified: this namespace is labelled for sidecar injection, but the sidecar injector webhooks could not be read to confirm its pods get one.';
   }
   if (coverage.injectorStopped) {
-    return `Sidecar enforcement is not confirmed: a sidecar injector that selects this namespace calls an istiod scaled to zero, so ${
+    const { how, istiods, webhooks } = coverage.injectorDown ?? {
+      how: 'scaled-to-zero',
+      istiods: 1,
+      webhooks: 1,
+    };
+    const one = istiods === 1;
+    return `Sidecar enforcement is not confirmed: ${
+      webhooks === 1
+        ? 'a sidecar injector that selects this namespace calls'
+        : 'sidecar injectors that select this namespace call'
+    } ${stoppedIstiodsNoun(how, istiods)}, so ${
       coverage.injectorEffect ?? 'new pods here are rejected or start without a sidecar'
-    }, and the sidecars connected to that istiod get no configuration updates. Whether they received this policy before it stopped cannot be told from here.`;
+    }, and ${stoppedUpdatesClause(how, istiods)}. Whether they received this policy ${
+      how === 'scaled-to-zero'
+        ? `before ${one ? 'it' : 'they'} stopped`
+        : how === 'unavailable'
+        ? `before ${one ? 'it' : 'they'} became unavailable`
+        : 'before they went down'
+    } cannot be told from here.`;
   }
   if (coverage.injectorUnchecked) {
-    return 'Sidecar enforcement is not confirmed: a sidecar injector selects this namespace, but whether an istiod runs behind it could not be checked. If none does, new pods here may be rejected or start without a sidecar, and the sidecars connected to that istiod get no configuration updates.';
+    return 'Sidecar enforcement is not confirmed: a sidecar injector selects this namespace, but whether an istiod is available behind it could not be checked. If none is, new pods here may be rejected or start without a sidecar, and the sidecars connected to that istiod may get no configuration updates.';
   }
   return 'Enforced by the sidecar proxies of the selected workloads, which this namespace injects.';
 }

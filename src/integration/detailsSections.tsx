@@ -9,6 +9,13 @@ import { isIncomplete } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
 import { hostMatchesService } from '../lib/host';
 import { useSidecarInjectors } from '../lib/injection';
+import {
+  stoppedHow,
+  stoppedIstiodGroups,
+  stoppedIstiodsParts,
+  stoppedRemedy,
+  stoppedUpdatesClause,
+} from '../lib/injectionParse';
 import { waypointClassOf } from '../lib/l7decision';
 import { NO_OBJECT, REVISION, SIDECAR_INJECTION, USE_WAYPOINT } from '../lib/labels';
 import {
@@ -494,8 +501,12 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const injectors = useSidecarInjectors(resource.cluster);
 
   const state = namespaceMeshState(resource, injectors);
-  // One stopped istiod or several, for the warning's wording.
-  const one = state.injectorStopped?.length === 1;
+  // The stopped istiods by how they are down, and what that means, for the warning.
+  const stoppedCount = state.injectorStopped?.length ?? 0;
+  const down = stoppedHow(state.injectorStopped ?? [], state.injectorUnavailable);
+  const stoppedParts = stoppedIstiodsParts(
+    stoppedIstiodGroups(state.injectorStopped ?? [], state.injectorUnavailable)
+  );
   const waypoint = resolveWaypoint(resource, resource);
 
   const mtls = effectiveMtls(
@@ -527,15 +538,20 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   return (
     <SectionBox title="Istio">
       {state.injectorStopped && (
-        // The label is right; the control plane it names is not running.
+        // The label is right; the control plane it names is scaled to zero or not available.
         <Alert severity="warning" sx={{ mb: 2 }}>
           {state.injectorStoppedWebhooks === 1
             ? 'A sidecar injector that selects this namespace calls'
             : 'Sidecar injectors that select this namespace call'}{' '}
-          <Mono>{state.injectorStopped.join(', ')}</Mono>, which {one ? 'is' : 'are'} scaled to
-          zero, so {state.injectorEffect}. Sidecars connected to{' '}
-          {one ? 'that istiod' : 'those istiods'} get no configuration updates. Scale{' '}
-          {one ? 'it' : 'them'} up, or relabel the namespace for a revision that runs.
+          {stoppedParts.map(part => (
+            <span key={part.istiods}>
+              {part.before}
+              <Mono>{part.istiods}</Mono>
+              {part.after}
+            </span>
+          ))}
+          , so {state.injectorEffect}, and {stoppedUpdatesClause(down, stoppedCount)}.{' '}
+          {stoppedRemedy(down, stoppedCount)}
         </Alert>
       )}
       {state.mode === 'out-of-mesh' &&

@@ -140,11 +140,22 @@ export const istiodService = (revision: string, cluster?: string) => ({
     spec: { selector: { app: 'istiod', 'istio.io/rev': revision }, ports: ISTIOD_PORTS },
   },
 });
-/** `podsLeft`: Pods not yet gone after scaling to zero (`status.replicas`). */
+/**
+ * The Deployment of `istiod-<rev>`. `podsLeft`: Pods not yet gone after
+ * scaling to zero (`status.replicas`). `available` sets its `Available`
+ * condition, with `reason` (the controller's own by default), and its
+ * `readyReplicas`; absent, it reports neither, as before its status is
+ * written.
+ */
 export const istiodDeployment = (
   revision: string,
   replicas: number,
-  { podsLeft = 0, cluster }: { podsLeft?: number; cluster?: string } = {}
+  {
+    podsLeft = 0,
+    cluster,
+    available,
+    reason = available ? 'MinimumReplicasAvailable' : 'MinimumReplicasUnavailable',
+  }: { podsLeft?: number; cluster?: string; available?: boolean; reason?: string } = {}
 ) => ({
   cluster,
   metadata: { name: `istiod-${revision}`, namespace: 'istio-system' },
@@ -155,7 +166,18 @@ export const istiodDeployment = (
         metadata: { labels: { app: 'istiod', 'istio.io/rev': revision, istio: 'istiod' } },
       },
     },
-    status: { replicas: replicas > 0 ? replicas : podsLeft },
+    status: {
+      replicas: replicas > 0 ? replicas : podsLeft,
+      ...(available === undefined ? {} : { readyReplicas: available ? replicas : 0 }),
+      ...(available === undefined
+        ? {}
+        : {
+            conditions: [
+              { type: 'Progressing', status: 'True', reason: 'NewReplicaSetAvailable' },
+              { type: 'Available', status: available ? 'True' : 'False', reason },
+            ],
+          }),
+    },
   },
 });
 

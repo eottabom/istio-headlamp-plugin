@@ -7,6 +7,7 @@ import {
   answered,
   istiodDeployment,
   istiodService,
+  istiodSlice,
   revisionWebhooks,
   unreadable,
   withBackends,
@@ -166,6 +167,35 @@ describe('from the cluster state to the chip', () => {
     });
   });
 
+  // An istiod that runs but is not available is not called stopped.
+  it('calls the injector unavailable when its istiod reports Available=False', () => {
+    const crashing: L7Inputs = {
+      ...inputs({
+        loading: false,
+        injectors: withBackends(
+          namespaceInjectors([{ jsonData: revisionWebhooks('1-29') }]),
+          [istiodService('1-29')],
+          [istiodDeployment('1-29', 1, { available: false })],
+          [istiodSlice('1-29', [false])]
+        ),
+      }),
+      namespaces: [{ metadata: { name: 'legacy', labels: { 'istio.io/rev': '1-29' } } }],
+    };
+    const coverage = resolveL7Coverage(policy, crashing);
+    expect(coverage).toMatchObject({
+      state: 'sidecar',
+      injectorStopped: true,
+      injectorDown: { how: 'unavailable', istiods: 1, webhooks: 1 },
+    });
+    expect(enforcementLabel(coverage)).toEqual({
+      label: 'L7 — sidecars, injector unavailable',
+      color: 'warning',
+    });
+    expect(sidecarSummary(coverage as Extract<L7Coverage, { state: 'sidecar' }>)).toMatch(
+      /^Sidecar enforcement is not confirmed: a sidecar injector that selects this namespace calls an istiod that is not available, so .* Whether they received this policy before it became unavailable cannot be told from here\.$/
+    );
+  });
+
   // The namespace's reason already says the check failed; the chip agrees.
   it('does not call sidecars enforcing when whether the injector’s istiod runs is unreadable', () => {
     const refused: L7Inputs = {
@@ -247,7 +277,30 @@ describe('from the cluster state to the chip', () => {
 describe('sidecarSummary', () => {
   it('opens with the doubt when the injector’s istiod is scaled to zero', () => {
     expect(sidecarSummary({ state: 'sidecar', requirements: L7, injectorStopped: true })).toMatch(
-      /^Sidecar enforcement is not confirmed: a sidecar injector .* scaled to zero/
+      /^Sidecar enforcement is not confirmed: a sidecar injector .* scaled to zero.* before it stopped cannot/
+    );
+  });
+
+  it('counts the istiods it names', () => {
+    expect(
+      sidecarSummary({
+        state: 'sidecar',
+        requirements: L7,
+        injectorStopped: true,
+        injectorDown: { how: 'mixed', istiods: 2, webhooks: 2 },
+      })
+    ).toMatch(
+      /^Sidecar enforcement is not confirmed: sidecar injectors that select this namespace call istiods that are scaled to zero or not available, so .* connected to those istiods may get no configuration updates\. .* policy before they went down cannot/
+    );
+    expect(
+      sidecarSummary({
+        state: 'sidecar',
+        requirements: L7,
+        injectorStopped: true,
+        injectorDown: { how: 'scaled-to-zero', istiods: 2, webhooks: 1 },
+      })
+    ).toMatch(
+      /^Sidecar enforcement is not confirmed: a sidecar injector that selects this namespace calls istiods scaled to zero, so .* connected to those istiods get no configuration updates\. .* policy before they stopped cannot/
     );
   });
 

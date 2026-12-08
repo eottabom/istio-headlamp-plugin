@@ -156,6 +156,150 @@ describe('namespaceMeshState with the injector webhooks', () => {
     );
   });
 
+  // An istiod that runs but keeps crashing answers no call either.
+  describe('an injector whose istiod reports Available=False', () => {
+    const crashing = (options: Parameters<typeof revisionWebhooks>[1] = {}): InjectorState => ({
+      loading: false,
+      injectors: withBackends(
+        namespaceInjectors([{ jsonData: revisionWebhooks('1-29', options) }]),
+        [istiodService('1-29')],
+        [istiodDeployment('1-29', 1, { available: false })],
+        [istiodSlice('1-29', [false])]
+      ),
+    });
+    const ns = labelled({ 'istio.io/rev': '1-29' });
+
+    it('warns as for a stopped one, with the condition’s reason', () => {
+      expect(namespaceMeshState(ns, crashing())).toEqual({
+        mode: 'sidecar',
+        reason:
+          'namespace labelled istio.io/rev=1-29, but a sidecar injector that selects it calls istio-system/istiod-1-29, which is not available (MinimumReplicasUnavailable), so new pods are rejected unless labelled sidecar.istio.io/inject=false',
+        revision: '1-29',
+        injectorStopped: ['istio-system/istiod-1-29'],
+        injectorUnavailable: [
+          { istiod: 'istio-system/istiod-1-29', reason: 'MinimumReplicasUnavailable' },
+        ],
+        injectorEffect: 'new pods are rejected unless labelled sidecar.istio.io/inject=false',
+        injectorStoppedWebhooks: 1,
+      });
+    });
+
+    it('says a restarted pod is rejected while it is not available', () => {
+      expect(podMeshState(plainPod(), ns, crashing()).reason).toContain(
+        "a restarted pod would be rejected while a sidecar injector's istiod is not available"
+      );
+    });
+
+    it('says a restarted pod starts without a sidecar when its webhook fails open', () => {
+      expect(podMeshState(plainPod(), ns, crashing({ failurePolicy: 'Ignore' })).reason).toContain(
+        'each sidecar injector called for it ignores the failure of an istiod that is not available'
+      );
+    });
+
+    // Two injectors calling the same istiod name it once.
+    it('names an istiod two injectors call once', () => {
+      const state: InjectorState = {
+        loading: false,
+        injectors: withBackends(
+          namespaceInjectors([
+            { jsonData: revisionWebhooks('1-29') },
+            { jsonData: revisionWebhooks('1-29', { name: 'istio-sidecar-injector-1-29-copy' }) },
+          ]),
+          [istiodService('1-29')],
+          [istiodDeployment('1-29', 1, { available: false })],
+          [istiodSlice('1-29')]
+        ),
+      };
+      expect(namespaceMeshState(ns, state)).toMatchObject({
+        injectorStopped: ['istio-system/istiod-1-29'],
+        injectorUnavailable: [
+          { istiod: 'istio-system/istiod-1-29', reason: 'MinimumReplicasUnavailable' },
+        ],
+        injectorStoppedWebhooks: 2,
+      });
+      expect(podMeshState(plainPod(), ns, state).reason).toContain(
+        "a restarted pod would be rejected while a sidecar injector's istiod is not available"
+      );
+    });
+
+    it('names one scaled to zero and one not available apart', () => {
+      const scaled = {
+        ...istiodDeployment('1-29', 0),
+        metadata: { name: 'istiod-1-29-b', namespace: 'istio-system' },
+      };
+      const state = namespaceMeshState(ns, {
+        loading: false,
+        injectors: withBackends(
+          namespaceInjectors([{ jsonData: revisionWebhooks('1-29') }]),
+          [istiodService('1-29')],
+          [istiodDeployment('1-29', 1, { available: false }), scaled],
+          [istiodSlice('1-29')]
+        ),
+      });
+      expect(state.reason).toContain(
+        'calls istio-system/istiod-1-29-b, which is scaled to zero, and istio-system/istiod-1-29, which is not available (MinimumReplicasUnavailable), so'
+      );
+      expect(
+        podMeshState(plainPod(), ns, {
+          loading: false,
+          injectors: withBackends(
+            namespaceInjectors([{ jsonData: revisionWebhooks('1-29') }]),
+            [istiodService('1-29')],
+            [istiodDeployment('1-29', 1, { available: false }), scaled],
+            [istiodSlice('1-29')]
+          ),
+        }).reason
+      ).toContain(
+        'a restarted pod would be rejected while the istiods that its rejecting sidecar injector calls are scaled to zero or not available'
+      );
+    });
+  });
+
+  // The restart reason names only the istiods of the injectors that decide
+  // it: those that reject the pod, among those its labels match.
+  it('names the istiods of the injectors that decide the restart', () => {
+    const ns = labelled({ 'istio.io/rev': '1-29' });
+    const injector = (
+      webhook: string,
+      failurePolicy: string,
+      istiod: string,
+      unavailable: boolean,
+      objectSelector?: { matchLabels: Record<string, string> }
+    ) => ({
+      configuration: 'istio-sidecar-injector-1-29',
+      webhook,
+      namespaceSelector: { matchLabels: { 'istio.io/rev': '1-29' } },
+      objectSelector,
+      service: { namespace: 'istio-system', name: 'istiod-1-29', port: 443 },
+      failurePolicy,
+      serving: 'stopped' as const,
+      stoppedIstiods: [istiod],
+      ...(unavailable ? { unavailableIstiods: [{ istiod }] } : {}),
+    });
+    const reason = (injectors: ReturnType<typeof injector>[]) =>
+      podMeshState(plainPod(), ns, { loading: false, injectors }).reason;
+    // An Ignore injector does not reject the pod.
+    expect(
+      reason([
+        injector('rev.namespace.sidecar-injector.istio.io', 'Fail', 'istio-system/a', false),
+        injector('namespace.sidecar-injector.istio.io', 'Ignore', 'istio-system/b', true),
+      ])
+    ).toContain(
+      "a restarted pod would be rejected while a sidecar injector's istiod is scaled to zero"
+    );
+    // One whose object selector does not match the pod is not called for it.
+    expect(
+      reason([
+        injector('rev.namespace.sidecar-injector.istio.io', 'Fail', 'istio-system/a', true),
+        injector('namespace.sidecar-injector.istio.io', 'Fail', 'istio-system/b', false, {
+          matchLabels: { app: 'other' },
+        }),
+      ])
+    ).toContain(
+      "a restarted pod would be rejected while a sidecar injector's istiod is not available"
+    );
+  });
+
   it('tells a pod without a sidecar that a restart would be rejected', () => {
     const state = podMeshState(
       plainPod(),
@@ -308,6 +452,48 @@ describe('namespaceMeshState with the injector webhooks', () => {
     );
   });
 
+  // Another revision injects the namespace too, but its objectSelector
+  // may not pick every pod the stopped one is called for.
+  it('warns of a stopped injector that fails open while another injects other pods', () => {
+    const alongside = (objectSelector?: any): InjectorState => ({
+      loading: false,
+      injectors: withBackends(
+        namespaceInjectors([
+          {
+            jsonData: revisionWebhooks('1-29', {
+              failurePolicy: 'Ignore',
+              objectSelector: { matchLabels: { team: 'payments' } },
+            }),
+          },
+          { jsonData: revisionWebhooks('1-30', { selects: '1-29', objectSelector }) },
+        ]),
+        [istiodService('1-29'), istiodService('1-30')],
+        [istiodDeployment('1-29', 0), istiodDeployment('1-30', 1)],
+        [istiodSlice('1-29')]
+      ),
+    });
+    const ns = labelled({ 'istio.io/rev': '1-29' });
+    expect(namespaceMeshState(ns, alongside({ matchLabels: { team: 'web' } }))).toMatchObject({
+      mode: 'sidecar',
+      injectorStopped: ['istio-system/istiod-1-29'],
+      injectorEffect:
+        'new pods its objectSelector picks (team=payments) and no other sidecar injector is called for, if any, start without a sidecar, as its webhook ignores the failure (failurePolicy: Ignore)',
+      injectorStoppedWebhooks: 1,
+    });
+    // The chart's selector, or the same one, stands in for it.
+    for (const objectSelector of [undefined, { matchLabels: { team: 'payments' } }]) {
+      expect(namespaceMeshState(ns, alongside(objectSelector)).injectorStopped).toBeUndefined();
+    }
+    // One that could not be read may reject pods instead, which is said first.
+    const web = alongside({ matchLabels: { team: 'web' } });
+    const unread: InjectorState = {
+      ...web,
+      injectors: [web.injectors[0], { ...web.injectors[1], serving: 'unreadable' }],
+    };
+    expect(namespaceMeshState(ns, unread)).toMatchObject({ injectorUnchecked: true });
+    expect(namespaceMeshState(ns, unread).injectorStopped).toBeUndefined();
+  });
+
   it('does not promise a sidecar on restart in a dual-labelled namespace that fails open', () => {
     const ns = labelled({ 'istio.io/rev': '1-29', 'istio.io/dataplane-mode': 'ambient' });
     const state = podMeshState(plainPod(), ns, failsOpen);
@@ -317,7 +503,7 @@ describe('namespaceMeshState with the injector webhooks', () => {
     expect(state.reason).not.toContain('would inject a sidecar');
   });
 
-  it('says when whether the injector’s istiod runs could not be checked', () => {
+  it('says when whether the injector’s istiod is available could not be checked', () => {
     const refused: InjectorState = {
       loading: false,
       injectors: withBackends(
@@ -329,12 +515,12 @@ describe('namespaceMeshState with the injector webhooks', () => {
     expect(namespaceMeshState(labelled({ 'istio.io/rev': '1-29' }), refused)).toEqual({
       mode: 'sidecar',
       reason:
-        "namespace labelled istio.io/rev=1-29 (whether a sidecar injector's istiod runs could not be checked)",
+        "namespace labelled istio.io/rev=1-29 (whether a sidecar injector's istiod is available could not be checked)",
       revision: '1-29',
       injectorUnchecked: true,
     });
     expect(podMeshState(plainPod(), labelled({ 'istio.io/rev': '1-29' }), refused).reason).toBe(
-      "namespace enables injection but this pod has no sidecar, and a restart may not add a sidecar, or may be rejected: whether a sidecar injector's istiod runs could not be checked"
+      "namespace enables injection but this pod has no sidecar, and a restart may not add a sidecar, or may be rejected: whether a sidecar injector's istiod is available could not be checked"
     );
     // One that fails open next to a running one cannot change what pods get.
     const running = withBackends(

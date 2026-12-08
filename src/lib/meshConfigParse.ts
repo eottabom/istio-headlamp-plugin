@@ -5,7 +5,8 @@
  * cluster or a browser; the hook in ./meshConfig.ts wires it to the API.
  */
 import yaml from 'js-yaml';
-import type { IstiodWhere } from './controlPlaneParse';
+import type { ListState } from './access';
+import type { IstiodWhere, MeshConfigReaders } from './controlPlaneParse';
 import { ISTIO_SYSTEM_NAMESPACE } from './labels';
 import { ISTIOD_LIMITED_BY_SETTINGS, LIMITED_BY_SETTINGS } from './readScope';
 
@@ -96,6 +97,16 @@ export function meshRootsAgree<T extends { metadata: { name: string }; jsonData?
   running: string[] = [],
   shared = false
 ): boolean {
+  return agreedMeshRoot(configMaps, stopped, running, shared) !== undefined;
+}
+
+/** The root the mesh configs agree on ({@link meshRootsAgree}), or undefined. */
+export function agreedMeshRoot<T extends { metadata: { name: string }; jsonData?: any }>(
+  configMaps: T[],
+  stopped: string[] = [],
+  running: string[] = [],
+  shared = false
+): string | undefined {
   const roots = new Set<string>();
   // A mesh config that sets no root: Istio's default, or the shared one's.
   const unset = () => {
@@ -113,15 +124,178 @@ export function meshRootsAgree<T extends { metadata: { name: string }; jsonData?
       continue;
     }
     const parsed = parseMeshConfig(raw);
-    if (!parsed || !add(parsed)) return false;
+    if (!parsed || !add(parsed)) return undefined;
   }
   for (const name of running) {
     const cm = configMaps.find(c => c.metadata.name === name);
-    if (!cm?.jsonData?.data?.mesh && !unset()) return false;
+    if (!cm?.jsonData?.data?.mesh && !unset()) return undefined;
   }
   const picked = pickMeshConfigMap(configMaps, stopped);
-  if (!add(parseMeshConfig(picked?.jsonData?.data?.mesh))) return false;
-  return roots.size <= 1;
+  if (!add(parseMeshConfig(picked?.jsonData?.data?.mesh))) return undefined;
+  return roots.size === 1 ? [...roots][0] : undefined;
+}
+
+/**
+ * The other namespaces a running istiod was found in that keep `root` from
+ * being confirmed. Each of them reads the mesh config of its own namespace,
+ * which can set another root for its proxies, so the root is one only when
+ * all of them agree on it.
+ */
+export interface RootElsewhere {
+  /** Their ConfigMaps could not be read (403, 5xx, or the cluster settings). */
+  unread: string[];
+  /** The running revisions in `unread`, for the wording; unset counts one each. */
+  unreadIstiods?: number;
+  /**
+   * Their mesh configs name another root, or may (`root` unset): see
+   * {@link agreedMeshRoot}. `several` when more than one revision runs there.
+   */
+  differ: { namespace: string; root?: string; several: boolean }[];
+}
+
+/**
+ * Which of `others` keep `root` open: those whose ConfigMaps were not read
+ * (`configMaps` null, or listed in `unread`), and those whose mesh configs do
+ * not agree on `root`. One namespace failing says nothing of the others.
+ */
+export function rootElsewhere<
+  T extends { metadata: { name: string; namespace?: string }; jsonData?: any }
+>(
+  root: string,
+  others: MeshConfigReaders[],
+  configMaps: T[] | null,
+  unread: readonly string[] = []
+): RootElsewhere {
+  const isRead = (o: MeshConfigReaders) => configMaps !== null && !unread.includes(o.namespace);
+  const differ = others.filter(isRead).flatMap(o => {
+    const here = (configMaps ?? []).filter(cm => cm.metadata.namespace === o.namespace);
+    const theirs = agreedMeshRoot(here, o.stopped, o.running, o.shared);
+    return theirs === root
+      ? []
+      : [{ namespace: o.namespace, root: theirs, several: o.running.length > 1 }];
+  });
+  const unreadOnes = others.filter(o => !isRead(o));
+  return {
+    unread: unreadOnes.map(o => o.namespace),
+    unreadIstiods: unreadOnes.reduce((n, o) => n + Math.max(1, o.running.length), 0),
+    differ,
+  };
+}
+
+/** How far the mesh root is known, all istiods found counted. */
+export interface MeshRootVerdict {
+  rootVerified: boolean;
+  /** The root waits for the ConfigMaps of the namespaces in `others`. */
+  rootLoading: boolean;
+  rootElsewhere: RootElsewhere;
+  /** Why the root is not confirmed, for "… not confirmed (<why>)" (`rootUnconfirmedWhy`). */
+  rootWhy: string;
+  /**
+   * Set when the root is not confirmed only because istiods disagree on it,
+   * and every root they take is known: no other namespace is the root, so a
+   * policy there keeps its namespace scope.
+   */
+  rootCandidates?: string[];
+}
+
+/**
+ * The mesh root once the other namespaces' mesh configs are counted. `own`
+ * says whether the control-plane namespace was read (istiod lookup answered,
+ * ConfigMaps listed), and `agree` whether its revisions take `root` together;
+ * `readOf` how far each other namespace's ConfigMaps were read, and
+ * `configMaps` what they hold. Until every one of them has answered the root
+ * is loading, so no confirmed root flashes before an istiod elsewhere turns
+ * out to take another. Where the revisions here already disagree the root is
+ * open at once, and the other namespaces are named once their cluster has
+ * answered for every namespace, or at once if they failed.
+ */
+export function meshRootVerdict<
+  T extends { metadata: { name: string; namespace?: string }; jsonData?: any }
+>(input: {
+  own: boolean;
+  agree: boolean;
+  /** The control-plane namespace, read on its own. */
+  namespace: string;
+  root: string;
+  where: IstiodWhere;
+  others: MeshConfigReaders[];
+  readOf: (namespace: string) => ListState;
+  configMaps: T[] | null;
+}): MeshRootVerdict {
+  const { own, agree, namespace, root, where, others, readOf, configMaps } = input;
+  const open: RootElsewhere = { unread: [], differ: [] };
+  if (!own) {
+    return {
+      rootVerified: false,
+      rootLoading: false,
+      rootElsewhere: open,
+      rootWhy: rootUnconfirmedWhy(where),
+    };
+  }
+  const states = others.map(o => readOf(o.namespace));
+  const answered = others.filter((_, i) => states[i] !== 'loading');
+  const unread = others.filter((_, i) => states[i] !== 'complete').map(o => o.namespace);
+  if (!agree) {
+    // Only those that answered: one still loading is neither read nor not.
+    const elsewhere = rootElsewhere(root, answered, configMaps, unread);
+    return {
+      rootVerified: false,
+      rootLoading: false,
+      rootElsewhere: elsewhere,
+      // Read, so only how they disagree is open, not whether they were read.
+      rootWhy: [
+        `the mesh configs in ${namespace} disagree, one cannot be parsed, or a shared one may set the root`,
+        elsewhereWhy(elsewhere),
+      ]
+        .filter(Boolean)
+        .join('; '),
+    };
+  }
+  if (answered.length < others.length) {
+    return {
+      rootVerified: false,
+      rootLoading: true,
+      rootElsewhere: open,
+      rootWhy: rootUnconfirmedWhy(where),
+    };
+  }
+  const elsewhere = rootElsewhere(root, others, configMaps, unread);
+  const settled = elsewhere.unread.length === 0 && elsewhere.differ.length === 0;
+  const known = elsewhere.unread.length === 0 && elsewhere.differ.every(d => d.root);
+  return {
+    rootVerified: settled,
+    rootLoading: false,
+    rootElsewhere: elsewhere,
+    rootWhy: rootUnconfirmedWhy(where, elsewhere),
+    ...(!settled && known
+      ? { rootCandidates: [...new Set([root, ...elsewhere.differ.map(d => d.root!)])] }
+      : {}),
+  };
+}
+
+/** The namespaces in `found`, as "a", "a and b" or "a, b and c". */
+function namesOf(found: string[]): string {
+  return found.length < 2
+    ? found.join('')
+    : `${found.slice(0, -1).join(', ')} and ${found[found.length - 1]}`;
+}
+
+/** Why another istiod keeps the root open, for {@link rootUnconfirmedWhy}. */
+function elsewhereWhy(elsewhere: RootElsewhere): string | undefined {
+  const { unread, differ } = elsewhere;
+  const reasons = [
+    unread.length > 0 &&
+      ((elsewhere.unreadIstiods ?? unread.length) === 1
+        ? `another istiod runs in ${unread[0]}, and its mesh config could not be read`
+        : `other istiods run in ${namesOf(unread)}, and their mesh configs could not be read`),
+    ...differ.map(d => {
+      const who = d.several ? `the istiods in ${d.namespace}` : `the istiod in ${d.namespace}`;
+      return d.root
+        ? `${who} ${d.several ? 'take' : 'takes'} ${d.root} as the root`
+        : `${who} may take another root: a mesh config there cannot be parsed, the mesh configs there disagree, or a shared one may set it`;
+    }),
+  ].filter(Boolean);
+  return reasons.length ? reasons.join('; ') : undefined;
 }
 
 /** Why the namespace istiod runs in, and the mesh config read from it, is not known. */
@@ -146,13 +320,16 @@ export function istiodWhereWhy(where: Exclude<IstiodWhere, 'known'>): string {
 
 /**
  * Why the mesh root namespace is not confirmed, for "… not confirmed (<why>)".
- * Where istiod's namespace is known, its mesh config was not readable, its
+ * Where istiod's namespace is known, an istiod in another namespace may take
+ * another root (`elsewhere`), or else its mesh config was not readable, its
  * revisions disagree on the root, or a shared one may set it.
  */
-export function rootUnconfirmedWhy(where: IstiodWhere): string {
-  return where === 'known'
-    ? 'mesh config not readable, its revisions disagree, or a shared mesh config may set the root'
-    : istiodWhereWhy(where);
+export function rootUnconfirmedWhy(where: IstiodWhere, elsewhere?: RootElsewhere): string {
+  if (where !== 'known') return istiodWhereWhy(where);
+  return (
+    (elsewhere && elsewhereWhy(elsewhere)) ??
+    'mesh config not readable, its revisions disagree, or a shared mesh config may set the root'
+  );
 }
 
 /** The ConfigMap shown on Proxy Configs, and what is known of who reads it. */

@@ -144,6 +144,16 @@ describe('policiesForWaypoint', () => {
     }
   });
 
+  it('leaves out a GatewayClass policy outside every root an istiod may take', () => {
+    const inCandidate = policy('ops-root', [classRef()]);
+    const outside = policy('shop', [classRef()]);
+    const root: MeshRoot = { state: 'unknown', candidates: ['istio-system', 'ops-root'] };
+    expect(policiesForWaypoint([inCandidate, outside], WAYPOINT, root)).toEqual({
+      attached: [],
+      unconfirmed: [inCandidate],
+    });
+  });
+
   it('lists a policy once when several refs reach the waypoint', () => {
     const both = policy('istio-system', [classRef(), gatewayRef()]);
     const twice = policy('shop', [gatewayRef(), gatewayRef()]);
@@ -210,5 +220,11 @@ describe('waypointRoot', () => {
     );
     expect(rootUnknownReason({ state: 'loading' }, one)).toBe('is still being read');
     expect(rootUnknownReason({ state: 'unknown' }, one)).toBe('could not be confirmed');
+    expect(
+      rootUnknownReason(
+        { state: 'unknown' },
+        { ...one, why: 'the istiod in a takes b as the root' }
+      )
+    ).toBe('could not be confirmed: the istiod in a takes b as the root');
   });
 });

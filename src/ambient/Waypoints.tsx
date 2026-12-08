@@ -151,6 +151,7 @@ export function WaypointsPage() {
     // The istiod lookup itself, not the Namespace list, says whether only the
     // settings kept the root from being found.
     where: meshConfig.where,
+    why: meshConfig.rootWhy,
   };
   const root = waypointRoot(configRoot, rootContext);
 

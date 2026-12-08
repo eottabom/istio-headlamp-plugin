@@ -18,7 +18,7 @@ import {
   proxyContainer,
   resolveWaypoint,
 } from '../lib/mesh';
-import { rootUnconfirmedWhy, useMeshConfig } from '../lib/meshConfig';
+import { useMeshConfig } from '../lib/meshConfig';
 import { EffectiveMtls, effectiveMtls, namespaceWidePolicies } from '../lib/peerAuthScope';
 import { LIMITED_BY_SETTINGS, limitedOnlyBySettings, ListCoverage } from '../lib/readScope';
 import { policiesForService, WaypointUse, waypointUse } from '../lib/servicePolicies';
@@ -251,7 +251,7 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
     : use?.state === 'unconfirmed'
     ? `waypoint use not confirmed (${use.reason})`
     : rootUnconfirmed
-    ? `mesh root namespace not confirmed (${rootUnconfirmedWhy(meshConfig.where)})`
+    ? `mesh root namespace not confirmed (${meshConfig.rootWhy})`
     : undefined;
   // A mesh-wide policy lives in the root namespace, which is not known until
   // the mesh config is read: until then the row is loading, not "none".
@@ -616,7 +616,7 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
                     namespace: limitedOnlyBySettings(paList),
                     root: limitedOnlyBySettings(rootPaList),
                   }}
-                  rootWhy={rootUnconfirmedWhy(meshConfig.where)}
+                  rootWhy={meshConfig.rootWhy}
                 />
                 {ignoredPolicies.length > 0 && (
                   <Typography variant="caption" color="text.secondary">

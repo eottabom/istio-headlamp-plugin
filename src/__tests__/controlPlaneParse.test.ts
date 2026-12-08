@@ -26,6 +26,7 @@ import {
   managedControlPlanes,
   managedLookup,
   managedStatusNote,
+  otherMeshConfigReaders,
   preferRunningIstiods,
   runningIstiodNamespaces,
   runningMeshConfigNames,
@@ -249,6 +250,97 @@ describe('sharesMeshConfig', () => {
     expect(sharesMeshConfig([withEnv(0, shared({ value: 'mesh-shared' }))], 'istio-system')).toBe(
       false
     );
+  });
+});
+
+describe('otherMeshConfigReaders', () => {
+  const deploy = (namespace: string, revision: string | undefined, replicas: number) => ({
+    metadata: {
+      name: 'istiod',
+      namespace,
+      labels: revision ? { 'istio.io/rev': revision } : {},
+    },
+    spec: { replicas },
+  });
+
+  it('lists the other namespaces a running istiod runs in, with their mesh configs', () => {
+    expect(
+      otherMeshConfigReaders(
+        [
+          deploy('istio-system', undefined, 1),
+          deploy('istio-ops', '1-30', 1),
+          deploy('istio-ops', '1-29', 0),
+          deploy('istio-old', undefined, 0),
+        ],
+        'istio-system'
+      )
+    ).toEqual([
+      { namespace: 'istio-ops', stopped: ['istio-1-29'], running: ['istio-1-30'], shared: false },
+    ]);
+  });
+
+  it('is empty with one control-plane namespace', () => {
+    expect(otherMeshConfigReaders([deploy('istio-system', undefined, 1)], 'istio-system')).toEqual(
+      []
+    );
+  });
+
+  // An istiod's Deployment with the given containers.
+  const withContainers = (namespace: string, containers: unknown[]) => ({
+    ...deploy(namespace, undefined, 1),
+    spec: { replicas: 1, template: { spec: { containers } } },
+  });
+  const discovery = (clusterId?: string) => ({
+    name: 'discovery',
+    env: clusterId ? [{ name: 'CLUSTER_ID', value: clusterId }] : [],
+  });
+
+  // CLUSTER_ID does not say which cluster's proxies an istiod serves, so
+  // leaving one out could confirm a root its proxies do not take.
+  it('keeps every istiod, whatever CLUSTER_ID it carries', () => {
+    const cases: [unknown[], string][] = [
+      // An external control plane beside this cluster's own istiod.
+      [
+        [
+          withContainers('istio-system', [discovery()]),
+          withContainers('external-istiod', [discovery('remote1')]),
+        ],
+        'external-istiod',
+      ],
+      // Picked first by name, the external one is the control-plane namespace.
+      [
+        [
+          withContainers('external-istiod', [discovery('remote1')]),
+          withContainers('mesh-local', [discovery()]),
+        ],
+        'mesh-local',
+      ],
+      // Another container of the Deployment sets CLUSTER_ID.
+      [
+        [
+          withContainers('istio-system', [discovery()]),
+          withContainers('istio-ops', [
+            discovery(),
+            { name: 'logger', env: [{ name: 'CLUSTER_ID', value: 'logs' }] },
+          ]),
+        ],
+        'istio-ops',
+      ],
+      // Two control planes in this cluster, only their clusterName differs.
+      [
+        [
+          withContainers('istio-system', [discovery('cluster1')]),
+          withContainers('istio-ops', [discovery()]),
+        ],
+        'istio-ops',
+      ],
+    ];
+    for (const [istiods, other] of cases) {
+      const found = istiods as Parameters<typeof otherMeshConfigReaders>[0];
+      expect(
+        otherMeshConfigReaders(found, controlPlaneNamespace(found)).map(o => o.namespace)
+      ).toEqual([other]);
+    }
   });
 });
 

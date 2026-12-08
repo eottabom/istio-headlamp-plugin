@@ -230,6 +230,45 @@ export function stoppedMeshConfigNames(
   return [...new Set(stopped)].filter(name => !read.has(name)).sort();
 }
 
+/** The mesh configs the istiods of one namespace read, as `meshRootsAgree` takes them. */
+export interface MeshConfigReaders {
+  namespace: string;
+  /** `stoppedMeshConfigNames` there. */
+  stopped: string[];
+  /** `runningMeshConfigNames` there. */
+  running: string[];
+  /** `sharesMeshConfig` there. */
+  shared: boolean;
+}
+
+/**
+ * The other namespaces a running istiod runs in, beside `namespace`, with the
+ * mesh configs read there. Each istiod reads the `istio` or `istio-<rev>`
+ * ConfigMap of its own namespace (pilot/pkg/bootstrap/mesh.go,
+ * getConfigurationSources), so each of them can set another root.
+ *
+ * Every one is kept, an external control plane's too: its `CLUSTER_ID` names
+ * the cluster it calls its own, not which cluster's proxies it serves, and
+ * the Deployment cannot tell which istiod serves this cluster's. Keeping one
+ * leaves the root open with its namespace named; leaving out the wrong one
+ * would confirm a root its proxies do not take.
+ */
+export function otherMeshConfigReaders(
+  istiods: (ReplicaCarrier & {
+    metadata: { namespace?: string; labels?: Record<string, string> };
+  })[],
+  namespace: string
+): MeshConfigReaders[] {
+  return runningIstiodNamespaces(istiods)
+    .filter(ns => ns !== namespace)
+    .map(ns => ({
+      namespace: ns,
+      stopped: stoppedMeshConfigNames(istiods, ns),
+      running: runningMeshConfigNames(istiods, ns),
+      shared: sharesMeshConfig(istiods, ns),
+    }));
+}
+
 /**
  * Whether the control-plane namespace is known rather than the fallback: a
  * running istiod was found (`isRunningIstiod`), or the lookup answered

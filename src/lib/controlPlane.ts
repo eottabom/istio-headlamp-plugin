@@ -12,6 +12,8 @@ import {
   istiodNamespaces,
   IstiodWhere,
   istiodWhere,
+  MeshConfigReaders,
+  otherMeshConfigReaders,
   runningIstiodNamespaces,
   runningMeshConfigNames,
   sharesMeshConfig,
@@ -50,6 +52,8 @@ export function useControlPlaneNamespace(cluster?: string): {
   runningMeshConfigs: string[];
   /** A running istiod in `namespace` merges in a shared mesh config; see `sharesMeshConfig`. */
   sharesMeshConfig: boolean;
+  /** The other namespaces a running istiod runs in, and the mesh configs read there. */
+  otherMeshConfigs: MeshConfigReaders[];
   /** A managed control plane (GKE) serves the cluster, and no istiod was found. */
   managed: boolean;
   loading: boolean;
@@ -130,6 +134,7 @@ export function useControlPlaneNamespace(cluster?: string): {
       stoppedMeshConfigs: stoppedMeshConfigNames(istiods, namespace),
       runningMeshConfigs: runningMeshConfigNames(istiods, namespace),
       sharesMeshConfig: sharesMeshConfig(istiods, namespace),
+      otherMeshConfigs: otherMeshConfigReaders(istiods, namespace),
       // Headlamp lists start from placeholder data, so isLoading stays false
       // while a failing request is retried; the list state does not.
       // With no istiod, whether a managed control plane serves the cluster decides `where`.

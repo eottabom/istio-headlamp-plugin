@@ -277,6 +277,23 @@ describe('sidecarSummary', () => {
       /^Enforced by the sidecar proxies/
     );
   });
+
+  // Sidecars enforce it either way; only how far it reaches is open.
+  it('adds the reach it has as the root while the root is open', () => {
+    const note =
+      ' If this namespace is the mesh root, which is not confirmed (mesh config not readable), it also applies to the workloads it matches in every other namespace, through their sidecars.';
+    for (const extra of [{}, { injectorStopped: true }]) {
+      const base = sidecarSummary({ state: 'sidecar', requirements: L7, ...extra });
+      expect(
+        sidecarSummary({
+          state: 'sidecar',
+          requirements: L7,
+          ...extra,
+          rootUnconfirmed: 'mesh config not readable',
+        })
+      ).toBe(base + note);
+    }
+  });
 });
 
 // Pods without a sidecar are in ambient; what ztunnel makes of the policy

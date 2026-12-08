@@ -89,6 +89,14 @@ export function enforcementLabel(coverage: L7Coverage): EnforcementLabel {
 
 /** The opening of the sidecar detail, worded to agree with the chip. */
 export function sidecarSummary(coverage: Extract<L7Coverage, { state: 'sidecar' }>): string {
+  const summary = sidecarEnforcement(coverage);
+  // As the root, its selector would reach every namespace's workloads.
+  return coverage.rootUnconfirmed
+    ? `${summary} If this namespace is the mesh root, which is not confirmed (${coverage.rootUnconfirmed}), it also applies to the workloads it matches in every other namespace, through their sidecars.`
+    : summary;
+}
+
+function sidecarEnforcement(coverage: Extract<L7Coverage, { state: 'sidecar' }>): string {
   if (coverage.scope === 'mesh') {
     return 'Enforced by the sidecar proxies of the matching workloads across the mesh: the policy is in the mesh root namespace, so it applies in every namespace, whatever the root namespace itself is labelled.';
   }

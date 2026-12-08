@@ -29,10 +29,11 @@ import { WAYPOINT_FOR } from '../../lib/labels';
 import { useMeshConfig } from '../../lib/meshConfig';
 import {
   peerAuthenticationScope,
+  peerAuthModeHedge,
   peerAuthPrecedence,
   siblingsUnreadWhy,
 } from '../../lib/peerAuthScope';
-import { appliesToScope, knownRoot, MeshRoot, meshRoot } from '../../lib/policyScope';
+import { appliesToScope, MeshRoot, meshRoot, someTakeAsRoot } from '../../lib/policyScope';
 import { limitedOnlyBySettings } from '../../lib/readScope';
 import { useCoveredList } from '../../lib/useReadScope';
 import {
@@ -248,7 +249,8 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
       !coverage.ambientPods &&
       !coverage.injectorUnverified &&
       !coverage.injectorStopped &&
-      !coverage.injectorUnchecked
+      !coverage.injectorUnchecked &&
+      !coverage.rootUnconfirmed
     ) {
       return null;
     }
@@ -655,7 +657,7 @@ export function peerAuthenticationHeaderInfo(pa: PeerAuthentication, root: MeshR
       value:
         root.state === 'loading'
           ? 'Checking the mesh root namespace…'
-          : peerAuthenticationScope(pa, knownRoot(root)),
+          : peerAuthenticationScope(pa, root),
       hideIfEmpty: false,
     },
   ];
@@ -728,12 +730,14 @@ function PeerAuthAppliesNote({ policy }: { policy: PeerAuthentication }) {
  */
 function PeerAuthModeNotices({ policy }: { policy: PeerAuthentication }) {
   const precedence = usePeerAuthPrecedence(policy);
+  const meshConfig = useMeshConfig(policy.cluster);
+  const root = meshRoot(meshConfig);
   const scope = appliesToScope({
     kind: 'PeerAuthentication',
     namespace: policy.metadata.namespace ?? '',
     attachment: policy.attachmentKind,
     labels: policy.selectorLabels,
-    root: meshRoot(useMeshConfig(policy.cluster)),
+    root,
   });
   if (precedence.state === 'loading' || scope.type === 'pending') return null;
   // istiod drops a selector on a PeerAuthentication in the root namespace.
@@ -753,7 +757,9 @@ function PeerAuthModeNotices({ policy }: { policy: PeerAuthentication }) {
       </ConfigWarning>
     );
   }
-  const conditional = precedence.state === 'unconfirmed';
+  const { conditional, selectorMayBeIgnored } = peerAuthModeHedge(scope, precedence);
+  // Some istiod takes this namespace as its root, rather than maybe one.
+  const rootTakers = someTakeAsRoot(root, policy.metadata.namespace);
   const prefix = conditional ? 'If this policy is in effect, workloads' : 'Workloads';
   return (
     <>
@@ -763,7 +769,15 @@ function PeerAuthModeNotices({ policy }: { policy: PeerAuthentication }) {
           {precedence.ignored.map(p => p.metadata.name).join(', ')}.
         </ConfigWarning>
       )}
-      {conditional && (
+      {selectorMayBeIgnored && (
+        <ConfigWarning severity="info" title="May not be in effect">
+          Istio ignores a PeerAuthentication with a workload selector in the mesh root namespace.{' '}
+          {rootTakers
+            ? `Istiods here take different roots (${meshConfig.rootWhy}), so it is ignored for the proxies of those that take this namespace.`
+            : `The root is not confirmed (${meshConfig.rootWhy}), and this namespace may be it.`}
+        </ConfigWarning>
+      )}
+      {precedence.state === 'unconfirmed' && (
         <ConfigWarning severity="info" title="Precedence unconfirmed">
           Whether Istio uses this one is not known: {precedence.siblingsUnread}.
         </ConfigWarning>

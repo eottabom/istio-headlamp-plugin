@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   flowsFromResult,
   formatRate,
+  historyFromResult,
   isOutside,
   OUTSIDE_IN,
   OUTSIDE_OUT,
+  withNow,
 } from '../lib/trafficParse';
 
 const sample = (metric: Record<string, string>, v: number) => ({
@@ -90,5 +92,61 @@ describe('formatRate', () => {
     expect(formatRate(5)).toBe('5.0 B/s');
     expect(formatRate(2300)).toBe('2.3 kB/s');
     expect(formatRate(45_000_000)).toBe('45 MB/s');
+  });
+});
+
+describe('historyFromResult', () => {
+  const series = (dir: string, policy: string, values: [number, string][]) => ({
+    metric: { dir, connection_security_policy: policy },
+    values,
+  });
+  const range = { start: 600, end: 1800, step: 600 };
+
+  it('splits In and Out, mTLS and the rest, every step, in milliseconds', () => {
+    const h = historyFromResult(
+      [
+        series('in', 'mutual_tls', [
+          [1200, '5'],
+          [600, '4'],
+        ]),
+        series('in', 'unknown', [[600, '1']]),
+        series('in', 'none', [[600, '2']]),
+        series('out', 'mutual_tls', [[600, '3']]),
+      ],
+      range
+    );
+    expect(h.in).toEqual([
+      { t: 600_000, mtls: 4, 'no-mtls': 3 },
+      { t: 1_200_000, mtls: 5, 'no-mtls': 0 },
+      { t: 1_800_000, mtls: null, 'no-mtls': null },
+    ]);
+    expect(h.out.map(p => p.mtls)).toEqual([3, null, null]);
+  });
+
+  it('skips series without a direction and values that are not numbers', () => {
+    const h = historyFromResult(
+      [series('', 'mutual_tls', [[600, '1']]), series('in', 'mutual_tls', [[600, 'NaN']])],
+      range
+    );
+    expect(h.in.every(p => p.mtls === null)).toBe(true);
+    expect(historyFromResult(undefined, range).out).toHaveLength(3);
+  });
+});
+
+describe('withNow', () => {
+  const points = [
+    { t: 600_000, mtls: 4, 'no-mtls': 0 },
+    { t: 1_200_000, mtls: null, 'no-mtls': null },
+  ];
+
+  it('ends the history with the map rates at the time they were read', () => {
+    expect(withNow(points, 1_500_000, { mtls: 7, 'no-mtls': 1 })).toEqual([
+      ...points,
+      { t: 1_500_000, mtls: 7, 'no-mtls': 1 },
+    ]);
+  });
+
+  it('adds nothing for rates read before the last step', () => {
+    expect(withNow(points, 1_200_000, { mtls: 7, 'no-mtls': 1 })).toBe(points);
   });
 });

@@ -598,3 +598,27 @@ test('the Traffic Map says when the address set is not one', async ({ page }) =>
     page.getByText(/The address set for this cluster, istio-system\/prometheus, is not/)
   ).toBeVisible();
 });
+
+// dev/sample-traffic.yaml keeps shop/loadgen calling shop/orders and other peers.
+test('the Traffic Map side panel shows a node, its peers and its last 24 h', async ({ page }) => {
+  test.setTimeout(150_000);
+  await go(page, '/istio/traffic-map');
+  const node = (name: string) =>
+    page.locator('.react-flow__node').filter({ hasText: name }).first();
+  await expect(async () => {
+    await page.reload();
+    await expect(node('shop')).toBeVisible({ timeout: 10_000 });
+  }).toPass({ timeout: 120_000 });
+
+  await node('shop').click();
+  const panel = page.getByRole('complementary', { name: 'shop' });
+  await expect(panel.getByRole('heading', { name: 'Out' })).toBeVisible();
+  await panel.getByRole('button', { name: 'Show its workloads' }).click();
+
+  await node('loadgen').click();
+  const loadgen = page.getByRole('complementary', { name: 'loadgen' });
+  await expect(loadgen.getByRole('link', { name: 'shop/orders' })).toBeVisible();
+  await expect(loadgen.getByRole('heading', { name: 'In' })).toBeVisible();
+  await expect(loadgen.getByRole('heading', { name: 'Out' })).toBeVisible();
+  await expect(loadgen.getByRole('img', { name: 'Out, last 24 h' })).toBeVisible();
+});

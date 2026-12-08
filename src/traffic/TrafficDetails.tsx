@@ -1,0 +1,438 @@
+/**
+ * Side panel of the Traffic Map: a node (what it is, In and Out peer by peer, security
+ * apart from direction) or an edge (the flows it sums). Everything comes from the
+ * flows the map already read; only the pods of a workload are read on top.
+ */
+import { Icon } from '@iconify/react';
+import { Activity, ApiProxy, K8s, Router, Utils } from '@kinvolk/headlamp-plugin/lib';
+import {
+  Box,
+  Button,
+  Chip,
+  IconButton,
+  Link,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableRow,
+  Tooltip,
+  Typography,
+} from '@mui/material';
+import { useTheme } from '@mui/material/styles';
+import { Fragment, ReactNode, useEffect, useRef, useState } from 'react';
+import { useSelector } from 'react-redux';
+import { Link as RouterLink, useHistory } from 'react-router-dom';
+import { selectorText } from '../lib/injectionParse';
+import { podMode } from '../lib/mesh';
+import { readFailure } from '../lib/prometheusParse';
+import {
+  EdgeKind,
+  FlowRow,
+  isApp,
+  NodeTraffic,
+  PeerRow,
+  TrafficEdge,
+  TrafficNode,
+} from '../lib/trafficGraph';
+import { formatRate, isOutside, OUTSIDE_IN } from '../lib/trafficParse';
+import { useCoveredList } from '../lib/useReadScope';
+import { edgeStyle } from './elements';
+
+/** Kubernetes workloads of the selected namespaces, by `ns/name`. */
+export type Workloads = Map<string, any>;
+
+const SECURITY: Record<EdgeKind, string> = { mtls: 'mTLS', 'no-mtls': 'No mTLS' };
+
+/** A chip in the colour of the map's edges, so it reads the same in light and dark. */
+function SecurityChip({ kind }: { kind: EdgeKind }) {
+  const theme = useTheme();
+  const { color } = edgeStyle(kind, theme);
+  return (
+    <Chip
+      size="small"
+      variant="outlined"
+      label={SECURITY[kind]}
+      sx={{ borderColor: color, color: kind === 'mtls' ? 'text.primary' : color }}
+    />
+  );
+}
+
+/** Workload kinds Istio names flows after, with their Headlamp routes and API paths. */
+const WORKLOAD_KINDS = [
+  { route: 'Deployment', api: 'apis/apps/v1', plural: 'deployments' },
+  { route: 'StatefulSet', api: 'apis/apps/v1', plural: 'statefulsets' },
+  { route: 'DaemonSet', api: 'apis/apps/v1', plural: 'daemonsets' },
+  { route: 'Job', api: 'apis/batch/v1', plural: 'jobs' },
+];
+
+const isFold = (id: string) => id.startsWith('fold:');
+
+/** Why a lookup found no page: no such workload, or one read refused or failed. */
+const LOOKUP_TEXT = {
+  missing: 'No Deployment, StatefulSet, DaemonSet or Job',
+  denied: 'Not allowed to read its kind',
+  failed: 'Could not check its kind',
+};
+
+/**
+ * A peer's name, linking to its page. A workload outside the selected namespaces has
+ * no known kind: it is looked up on click, one GET per kind, until one is found or a
+ * read answers other than "not found".
+ */
+function PeerLink({ peer, workloads }: { peer: string; workloads: Workloads }) {
+  const history = useHistory();
+  const [state, setState] = useState<'idle' | 'looking' | keyof typeof LOOKUP_TEXT>('idle');
+  if (isOutside(peer)) return <>Outside the mesh</>;
+  if (!peer.includes('/')) {
+    return (
+      <Link component={RouterLink} to={Router.createRouteURL('namespace', { name: peer })}>
+        {peer}
+      </Link>
+    );
+  }
+  // An app is a label, with no page of its own.
+  if (isApp(peer)) return <>{peer}</>;
+  const [namespace, name] = peer.split('/');
+  const known = workloads.get(peer);
+  if (known) {
+    return (
+      <Link component={RouterLink} to={Router.createRouteURL(known.kind, { namespace, name })}>
+        {peer}
+      </Link>
+    );
+  }
+  const open = async () => {
+    setState('looking');
+    const cluster = Utils.getCluster() ?? undefined;
+    for (const k of WORKLOAD_KINDS) {
+      try {
+        await ApiProxy.clusterRequest(`/${k.api}/namespaces/${namespace}/${k.plural}/${name}`, {
+          cluster,
+        });
+        history.push(Router.createRouteURL(k.route, { namespace, name }));
+        return;
+      } catch (e) {
+        const failure = readFailure(e as { status?: number });
+        // Not this kind; try the next one.
+        if (failure === 'missing') continue;
+        setState(failure);
+        return;
+      }
+    }
+    setState('missing');
+  };
+  const why = state === 'idle' || state === 'looking' ? '' : LOOKUP_TEXT[state];
+  return (
+    <Tooltip title={why}>
+      <Link component="button" onClick={open} sx={{ textAlign: 'left' }}>
+        {peer}
+        {state === 'looking' ? '…' : ''}
+      </Link>
+    </Tooltip>
+  );
+}
+
+function PeerTable(props: {
+  title?: string;
+  rows: PeerRow[];
+  workloads: Workloads;
+  onLocate?: (peer: string) => void;
+}) {
+  const { title, rows, workloads, onLocate } = props;
+  return (
+    <Box mt={title ? 3 : 2}>
+      {title && (
+        <Typography variant="h5" gutterBottom>
+          {title}
+        </Typography>
+      )}
+      {rows.length === 0 ? (
+        <Typography sx={{ opacity: 0.8 }}>None</Typography>
+      ) : (
+        <Table size="small">
+          <TableHead>
+            <TableRow>
+              <TableCell>Peer</TableCell>
+              <TableCell>Security</TableCell>
+              <TableCell align="right">Rate</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {rows.map(r => (
+              <TableRow key={`${r.peer}|${r.kind}`}>
+                <TableCell sx={{ overflowWrap: 'anywhere' }}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                    <PeerLink peer={r.peer} workloads={workloads} />
+                    {onLocate && (
+                      <IconButton
+                        size="small"
+                        title="Show on the map"
+                        aria-label={`Show ${
+                          isOutside(r.peer) ? 'Outside the mesh' : r.peer
+                        } on the map`}
+                        onClick={() => onLocate(r.peer)}
+                      >
+                        <Icon icon="mdi:crosshairs-gps" width="16px" />
+                      </IconButton>
+                    )}
+                  </Box>
+                </TableCell>
+                <TableCell>
+                  <SecurityChip kind={r.kind} />
+                </TableCell>
+                <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
+                  {formatRate(r.rate)}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </Box>
+  );
+}
+
+const ENDED = new Set(['Succeeded', 'Failed']);
+
+/** The running pods of a workload and how they are in the mesh, e.g. `2, ambient`. */
+function Pods({ workload }: { workload: any }) {
+  const { query, list } = useCoveredList(K8s.ResourceClasses.Pod, {
+    namespace: workload.metadata.namespace,
+    labelSelector: selectorText(workload?.jsonData?.spec?.selector ?? {}),
+  });
+  const [all] = query;
+  if (list.state === 'unreadable') return <>Not readable</>;
+  if (list.state === 'loading' || !all) return <>…</>;
+  // Pods that ended, such as evicted ones, are kept by Kubernetes but do not run.
+  const pods = all.filter((p: any) => !ENDED.has(p.jsonData?.status?.phase));
+  const modes = [...new Set(pods.map((p: any) => podMode(p)))];
+  return (
+    <>
+      {list.state === 'partial' ? `At least ${pods.length}` : pods.length}
+      {modes.length ? `, ${modes.join(' and ')}` : ''}
+    </>
+  );
+}
+
+/**
+ * Name and value rows, as Headlamp's NameValueTable shows them, with a label column
+ * sized to its labels: that table's grid squeezes them in a narrow panel.
+ */
+function Rows({ rows }: { rows: { name: string; value: ReactNode }[] }) {
+  return (
+    <Box
+      component="dl"
+      sx={{
+        display: 'grid',
+        gridTemplateColumns: 'max-content 1fr',
+        columnGap: 3,
+        m: 0,
+        '& > *': { py: 1, borderBottom: '1px solid', borderColor: 'divider', m: 0 },
+        '& > dt': { color: 'text.secondary' },
+        '& > dd': { overflowWrap: 'anywhere' },
+      }}
+    >
+      {rows.map(r => (
+        <Fragment key={r.name}>
+          <dt>{r.name}</dt>
+          <dd>{r.value}</dd>
+        </Fragment>
+      ))}
+    </Box>
+  );
+}
+
+const ACTIVITY_ID = 'istio-traffic-map-details';
+
+/**
+ * Shows the details of the selection in a Headlamp activity, set up as Headlamp sets up
+ * the details of a Pod or a Service: where its settings put details (right by default),
+ * temporary until clicked into, so a click elsewhere closes it, and minimized by
+ * Headlamp when the page changes. The viewer can dock it, go full screen or minimize
+ * it. The content follows the selection; closing it clears the selection.
+ */
+export function useDetailsActivity(
+  panel: { title: string; content: ReactNode } | null,
+  onClosed: () => void
+) {
+  const open = useSelector((s: any) => !!s.activity?.activities?.[ACTIVITY_ID]);
+  const location = useSelector((s: any) => s.drawerMode?.detailsDrawerLocation ?? 'split-right');
+  // Back on the map after another page, nothing is selected any more: it is closed.
+  const launched = useRef(open);
+  useEffect(() => {
+    if (launched.current && !open) {
+      launched.current = false;
+      onClosed();
+      return;
+    }
+    if (!panel) {
+      if (launched.current) Activity.close(ACTIVITY_ID);
+      launched.current = false;
+      return;
+    }
+    const content = <Box sx={{ p: 2 }}>{panel.content}</Box>;
+    if (launched.current) {
+      Activity.update(ACTIVITY_ID, { title: panel.title, content });
+      return;
+    }
+    launched.current = true;
+    Activity.launch({
+      id: ACTIVITY_ID,
+      // Headlamp's kind for resource details; not in this version's types yet.
+      ...({ kind: 'details' } as {}),
+      title: panel.title,
+      content,
+      location,
+      temporary: true,
+      icon: <Icon icon="mdi:transit-connection-variant" width="100%" height="100%" />,
+      cluster: Utils.getCluster() ?? undefined,
+    });
+  });
+}
+
+export function NodeDetails(props: {
+  node: TrafficNode;
+  traffic: NodeTraffic;
+  workloads: Workloads;
+  onOpenNamespace: (namespace: string) => void;
+  onUnfold: (foldId: string) => void;
+  onLocate: (peer: string) => void;
+  /** The 24 h chart of one direction, drawn at the top of its column. */
+  history?: (dir: 'in' | 'out') => ReactNode;
+}) {
+  const { node, traffic, workloads } = props;
+  const workloadList = (
+    <Box sx={{ display: 'flex', flexDirection: 'column' }}>
+      {traffic.workloads.map(w => (
+        <PeerLink key={w} peer={w} workloads={workloads} />
+      ))}
+    </Box>
+  );
+  const rows: { name: string; value: ReactNode }[] = [];
+  const fold = node.foldOf;
+  if (fold) {
+    rows.push({
+      name: fold.side === 'out' ? 'Destinations of' : 'Sources of',
+      value: <PeerLink peer={fold.node} workloads={workloads} />,
+    });
+  } else if (node.app) {
+    rows.push({ name: 'App', value: `${node.namespace}/${node.name}` });
+    rows.push({ name: 'Workloads', value: workloadList });
+  } else if (node.kind === 'workload') {
+    const object = workloads.get(node.id);
+    rows.push({
+      name: object?.kind ?? 'Workload',
+      value: <PeerLink peer={node.id} workloads={workloads} />,
+    });
+    if (object) rows.push({ name: 'Pods', value: <Pods workload={object} /> });
+  } else if (node.kind === 'namespace') {
+    rows.push({ name: 'Namespace', value: <PeerLink peer={node.id} workloads={workloads} /> });
+    if (node.opened) rows.push({ name: 'Workloads', value: workloadList });
+    else if (node.count) rows.push({ name: 'Workloads', value: node.count });
+  } else {
+    rows.push({
+      name: 'Peers',
+      value: node.id === OUTSIDE_IN ? 'Sources outside the mesh' : 'Destinations outside the mesh',
+    });
+  }
+  if (!fold) {
+    rows.push({ name: 'In', value: formatRate(traffic.inRate) });
+    rows.push({ name: 'Out', value: formatRate(traffic.outRate) });
+  }
+  return (
+    <>
+      <Rows rows={rows} />
+      {node.kind === 'namespace' && !node.opened && (
+        <Button
+          sx={{ mt: 2 }}
+          variant="outlined"
+          size="small"
+          onClick={() => props.onOpenNamespace(node.id)}
+        >
+          Show its workloads
+        </Button>
+      )}
+      {fold && (
+        <Button
+          sx={{ mt: 2 }}
+          variant="outlined"
+          size="small"
+          onClick={() => props.onUnfold(node.id)}
+        >
+          Show these peers
+        </Button>
+      )}
+      {fold ? (
+        <PeerTable title="Peers" rows={traffic[fold.side]} workloads={workloads} />
+      ) : (
+        // In and Out side by side when there is room, each with its 24 h and its peers.
+        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 3, mt: 3 }}>
+          {(['in', 'out'] as const).map(dir => (
+            <Box key={dir} sx={{ minWidth: 0 }}>
+              <Typography variant="h5" gutterBottom>
+                {dir === 'in' ? 'In' : 'Out'}
+              </Typography>
+              {props.history?.(dir)}
+              <PeerTable rows={traffic[dir]} workloads={workloads} onLocate={props.onLocate} />
+            </Box>
+          ))}
+        </Box>
+      )}
+    </>
+  );
+}
+
+export function EdgeDetails(props: {
+  edge: TrafficEdge;
+  rows: FlowRow[];
+  workloads: Workloads;
+  /** The 24 h chart of the edge, below its rows. */
+  history?: ReactNode;
+}) {
+  const { edge, rows, workloads } = props;
+  const end = (id: string) =>
+    isFold(id) ? 'Folded peers' : <PeerLink peer={id} workloads={workloads} />;
+  return (
+    <>
+      <Rows
+        rows={[
+          { name: 'From', value: end(edge.source) },
+          { name: 'To', value: end(edge.target) },
+          { name: 'Security', value: <SecurityChip kind={edge.kind} /> },
+          { name: 'Rate', value: formatRate(edge.rate) },
+        ]}
+      />
+      {props.history && <Box mt={3}>{props.history}</Box>}
+      <Box mt={3}>
+        <Typography variant="h5" gutterBottom>
+          Flows
+        </Typography>
+        <Table size="small">
+          <TableHead>
+            <TableRow>
+              <TableCell>Source</TableCell>
+              <TableCell>Destination</TableCell>
+              <TableCell align="right">Rate</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {rows.map(r => (
+              <TableRow key={`${r.source}>${r.target}`}>
+                <TableCell sx={{ overflowWrap: 'anywhere' }}>
+                  <PeerLink peer={r.source} workloads={workloads} />
+                </TableCell>
+                <TableCell sx={{ overflowWrap: 'anywhere' }}>
+                  <PeerLink peer={r.target} workloads={workloads} />
+                </TableCell>
+                <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
+                  {formatRate(r.rate)}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </Box>
+    </>
+  );
+}

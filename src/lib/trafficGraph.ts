@@ -10,6 +10,7 @@
  * Kept free of Headlamp and React imports so it can be tested without a cluster.
  */
 import { Flow, isOutside, OUTSIDE_IN, Security } from './trafficParse';
+import type { HistoryTarget } from './trafficQuery';
 
 export type EdgeKind = Security;
 
@@ -27,8 +28,12 @@ export interface TrafficNode {
   namespace?: string;
   /** Workloads folded into a namespace node, or peers folded into a fold node. */
   count?: number;
-  /** A workload node that stands for an app (`ns/app`). */
+  /** A workload node that stands for an app (`ns/app=label`). */
   app?: boolean;
+  /** A namespace drawn as a box around its workloads, selected by clicking the box. */
+  opened?: boolean;
+  /** A fold node: the node whose peers it holds, on which side, and those peers. */
+  foldOf?: { node: string; side: 'in' | 'out'; peers: string[] };
 }
 
 export interface TrafficEdge {
@@ -73,6 +78,7 @@ const namespaceOf = (peer: string) => peer.split('/')[0];
 
 /** An app node's id, `ns/app=name`: `=` is not allowed in workload names. */
 const APP = '/app=';
+export const isApp = (id: string) => id.includes(APP);
 
 /**
  * Group By until the viewer picks one: namespaces for the whole cluster, so opening
@@ -95,24 +101,25 @@ export function shownAs(peer: string, view: GraphView): string {
 }
 
 /** Grouped by app, `ns/workload` becomes `ns/app=label` when the workload has the label. */
-function inApps<
-  T extends { source: string; target: string; sourceApp?: string; targetApp?: string }
->(rows: T[], view: GraphView): T[] {
-  if (view.groupBy !== 'app') return rows;
-  const app = (peer: string, label?: string) =>
-    label && peer.includes('/') ? `${namespaceOf(peer)}${APP}${label}` : peer;
-  return rows.map(r => ({
-    ...r,
-    source: app(r.source, r.sourceApp),
-    target: app(r.target, r.targetApp),
-  }));
+function appOf(peer: string, label: string | undefined, view: GraphView): string {
+  return view.groupBy === 'app' && label && peer.includes('/')
+    ? `${namespaceOf(peer)}${APP}${label}`
+    : peer;
+}
+
+/** The two nodes a flow is drawn between, before Fold and Hide. */
+function drawnEnds(f: Flow, view: GraphView): [string, string] {
+  return [
+    shownAs(appOf(f.source, f.sourceApp, view), view),
+    shownAs(appOf(f.target, f.targetApp, view), view),
+  ];
 }
 
 function nodeOf(id: string): TrafficNode {
   if (isOutside(id)) {
     return { id, kind: id === OUTSIDE_IN ? 'outside-in' : 'outside-out', name: 'Outside the mesh' };
   }
-  if (id.includes(APP)) {
+  if (isApp(id)) {
     const [namespace, name] = id.split(APP);
     return { id, kind: 'workload', name, namespace, app: true };
   }
@@ -126,9 +133,12 @@ export function buildGraph(flows: Flow[], view: GraphView): TrafficGraph {
   const folded = new Map<string, Set<string>>();
   const edges = new Map<string, TrafficEdge>();
 
-  const add = (source: string, target: string, kind: EdgeKind, rate: number) => {
+  const add = (f: Flow) => {
+    const kind = f.security;
     if (!view.kinds.has(kind)) return;
-    const [s, t] = [shownAs(source, view), shownAs(target, view)];
+    const source = appOf(f.source, f.sourceApp, view);
+    const target = appOf(f.target, f.targetApp, view);
+    const [s, t] = drawnEnds(f, view);
     // Traffic inside one node is not drawn: a loop says nothing.
     if (s === t) return;
     for (const [peer, id] of [
@@ -140,11 +150,11 @@ export function buildGraph(flows: Flow[], view: GraphView): TrafficGraph {
     }
     const id = `${s}>${t}:${kind}`;
     const e = edges.get(id) ?? { id, source: s, target: t, kind, rate: 0 };
-    e.rate += rate;
+    e.rate += f.bytesPerSec;
     edges.set(id, e);
   };
 
-  for (const f of inApps(flows, view)) add(f.source, f.target, f.security, f.bytesPerSec);
+  flows.forEach(add);
   for (const [id, peers] of folded) nodes.get(id)!.count = peers.size;
   const hidden: Hidden = {
     small: view.minShare ? hideSmallShares(edges, view.minShare) : 0,
@@ -231,6 +241,7 @@ function foldPeers(
       kind: 'fold',
       name: `${peers.size} ${allNamespaces ? 'namespaces' : 'peers'}`,
       count: peers.size,
+      foldOf: { node, side, peers: [...peers].sort() },
     });
   }
   return merged;
@@ -246,13 +257,163 @@ export function structureKey(g: TrafficGraph): string {
  * selection no longer drawn (folded, grouped or filtered away) fades nothing.
  */
 export function neighbourhood(g: TrafficGraph, selected: string | null) {
-  if (!selected || !g.nodes.some(n => n.id === selected)) return null;
-  const nodes = new Set([selected]);
+  if (!selected) return null;
+  // A namespace drawn as a box stands for its workloads.
+  const own = new Set(
+    g.nodes.some(n => n.id === selected)
+      ? [selected]
+      : g.nodes.filter(n => n.kind === 'workload' && n.namespace === selected).map(n => n.id)
+  );
+  if (!own.size) return null;
+  const nodes = new Set(own);
   const edges = new Set<string>();
   for (const e of g.edges) {
-    if (e.source !== selected && e.target !== selected) continue;
+    if (!own.has(e.source) && !own.has(e.target)) continue;
     edges.add(e.id);
     nodes.add(e.source).add(e.target);
   }
   return { nodes, edges };
+}
+
+/** A namespace drawn as a box, as a node of its own for the panel; null if not drawn. */
+export function openedNamespace(g: TrafficGraph, namespace: string): TrafficNode | null {
+  const count = g.nodes.filter(n => n.kind === 'workload' && n.namespace === namespace).length;
+  if (!count || g.nodes.some(n => n.id === namespace)) return null;
+  return { id: namespace, kind: 'namespace', name: namespace, count, opened: true };
+}
+
+/** The selected edge and its two ends; everything else is faded, as for a node. */
+export function edgeFocus(g: TrafficGraph, edgeId: string | null) {
+  const e = edgeId ? g.edges.find(x => x.id === edgeId) : undefined;
+  if (!e) return null;
+  return { nodes: new Set([e.source, e.target]), edges: new Set([e.id]) };
+}
+
+/**
+ * The node a peer of the panel is drawn as: itself, or the fold node that holds it on
+ * the side of `from`. Null when it is not on the map (hidden, or filtered out).
+ */
+export function drawnNode(g: TrafficGraph, peer: string, from: string): string | null {
+  if (g.nodes.some(n => n.id === peer)) return peer;
+  const fold = g.nodes.find(n => n.foldOf?.node === from && n.foldOf.peers.includes(peer));
+  return fold?.id ?? null;
+}
+
+/** What a node exchanges with one peer, for one security, summed. */
+export interface PeerRow {
+  peer: string;
+  kind: EdgeKind;
+  /** Bytes per second. */
+  rate: number;
+}
+
+export interface NodeTraffic {
+  in: PeerRow[];
+  out: PeerRow[];
+  inRate: number;
+  outRate: number;
+  /** An app node or an opened namespace: the workloads it stands for. */
+  workloads: string[];
+}
+
+/** Bytes per second of each security in `rows`: a column of the panel, or an edge. */
+export function bySecurity(rows: { kind: EdgeKind; rate: number }[]): Record<EdgeKind, number> {
+  const rates: Record<EdgeKind, number> = { mtls: 0, 'no-mtls': 0 };
+  for (const r of rows) rates[r.kind] += r.rate;
+  return rates;
+}
+
+const byRate = <T extends { rate: number }>(rows: Iterable<T>) =>
+  [...rows].sort((a, b) => b.rate - a.rate);
+
+/**
+ * The traffic of a node, peer by peer, with the security chips shown and before Fold
+ * and Hide, so the panel lists what the map leaves out. A fold node gets the peers it
+ * holds, on its side, with what they exchange with the node they were folded from.
+ */
+export function nodeTraffic(flows: Flow[], view: GraphView, node: TrafficNode): NodeTraffic {
+  const rows = { in: new Map<string, PeerRow>(), out: new Map<string, PeerRow>() };
+  const workloads = new Set<string>();
+  const add = (side: 'in' | 'out', peer: string, kind: EdgeKind, rate: number) => {
+    const key = `${peer}|${kind}`;
+    const row = rows[side].get(key) ?? { peer, kind, rate: 0 };
+    row.rate += rate;
+    rows[side].set(key, row);
+  };
+  const fold = node.foldOf;
+  const members = new Set(fold?.peers);
+  // An opened namespace: its workloads are the node, and traffic between them is not counted.
+  const self = (drawn: string) =>
+    drawn === node.id || (!!node.opened && drawn.includes('/') && namespaceOf(drawn) === node.id);
+  for (const f of flows) {
+    if (!view.kinds.has(f.security)) continue;
+    const [s, t] = drawnEnds(f, view);
+    if (s === t) continue;
+    if (fold) {
+      if (fold.side === 'out' && s === fold.node && members.has(t))
+        add('out', t, f.security, f.bytesPerSec);
+      if (fold.side === 'in' && t === fold.node && members.has(s))
+        add('in', s, f.security, f.bytesPerSec);
+      continue;
+    }
+    if ((node.app || node.opened) && self(s)) workloads.add(f.source);
+    if ((node.app || node.opened) && self(t)) workloads.add(f.target);
+    if (self(s) && self(t)) continue;
+    if (self(t)) add('in', s, f.security, f.bytesPerSec);
+    if (self(s)) add('out', t, f.security, f.bytesPerSec);
+  }
+  const total = (m: Map<string, PeerRow>) => [...m.values()].reduce((n, r) => n + r.rate, 0);
+  return {
+    in: byRate(rows.in.values()),
+    out: byRate(rows.out.values()),
+    inRate: total(rows.in),
+    outRate: total(rows.out),
+    workloads: [...workloads].sort(),
+  };
+}
+
+/** One flow behind an edge: the workloads (or namespaces) as Istio reports them. */
+export interface FlowRow {
+  source: string;
+  target: string;
+  kind: EdgeKind;
+  /** Bytes per second. */
+  rate: number;
+}
+
+/** The flows an edge stands for, biggest first: what a namespace, app or fold edge sums. */
+export function edgeFlows(flows: Flow[], view: GraphView, g: TrafficGraph, edge: TrafficEdge) {
+  const folds = new Map(g.nodes.filter(n => n.foldOf).map(n => [n.id, new Set(n.foldOf!.peers)]));
+  const matches = (end: string, drawn: string) => end === drawn || !!folds.get(end)?.has(drawn);
+  const rows = new Map<string, FlowRow>();
+  for (const f of flows) {
+    if (f.security !== edge.kind) continue;
+    const [s, t] = drawnEnds(f, view);
+    if (s === t || !matches(edge.source, s) || !matches(edge.target, t)) continue;
+    const key = `${f.source}>${f.target}`;
+    const row = rows.get(key) ?? { source: f.source, target: f.target, kind: f.security, rate: 0 };
+    row.rate += f.bytesPerSec;
+    rows.set(key, row);
+  }
+  return byRate(rows.values());
+}
+
+/**
+ * What the 24 h history reads for a node; null for fold and outside nodes. A node
+ * outside the selected namespaces is drawn with its traffic with them only, and its
+ * history reads that traffic only.
+ */
+export function historyTarget(node: TrafficNode, view: GraphView): HistoryTarget | null {
+  if (node.kind !== 'namespace' && node.kind !== 'workload') return null;
+  const namespace = node.kind === 'namespace' ? node.id : node.namespace!;
+  const target: HistoryTarget =
+    node.kind === 'namespace'
+      ? { namespace }
+      : node.app
+      ? { namespace, app: node.name }
+      : { namespace, workload: node.name };
+  if (view.namespaces.size && !view.namespaces.has(namespace)) {
+    target.peers = [...view.namespaces].sort();
+  }
+  return target;
 }

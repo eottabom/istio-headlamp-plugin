@@ -3,15 +3,23 @@ import {
   backendFailures,
   backendListOf,
   failedClusters,
+  groupSeparator,
   injectionCheck,
   injectorServiceNamespaces,
   InjectorState,
+  injectorsUnconfirmed,
   injectorsWithBackends,
   namespaceInjectors,
   podInjection,
   rejectedPods,
   selectorMatches,
   selectorText,
+  stoppedGroupText,
+  stoppedHow,
+  stoppedIstiodGroups,
+  stoppedIstiodsNoun,
+  stoppedIstiodsText,
+  stoppedRemedy,
 } from '../lib/injectionParse';
 import {
   answered,
@@ -233,6 +241,174 @@ describe('injectorsWithBackends', () => {
     ).toMatchObject({
       serving: 'stopped',
       stoppedIstiods: ['istio-system/istiod-1-29'],
+    });
+  });
+
+  // A running istiod whose Pods keep crashing or cannot start still
+  // counts as running; its Deployment's Available condition says it is not.
+  describe('an istiod that runs but reports Available=False', () => {
+    const crashing = istiodDeployment('1-29', 1, { available: false });
+
+    it('is stopped when the Service has no ready endpoint, naming the reason', () => {
+      for (const slices of [[istiodSlice('1-29', [false])], [istiodSlice('1-29')]]) {
+        expect(serving([istiodService('1-29')], [crashing], slices)).toMatchObject({
+          serving: 'stopped',
+          stoppedIstiods: ['istio-system/istiod-1-29'],
+          unavailableIstiods: [
+            { istiod: 'istio-system/istiod-1-29', reason: 'MinimumReplicasUnavailable' },
+          ],
+        });
+      }
+    });
+
+    // With more replicas than may be unavailable, one failing replica turns
+    // the condition False while the others still answer.
+    it('is served while another replica is ready', () => {
+      expect(
+        serving([istiodService('1-29')], [crashing], [istiodSlice('1-29', [false, true])]).serving
+      ).toBe('served');
+    });
+
+    it('waits for the EndpointSlices before it is stopped', () => {
+      expect(serving([istiodService('1-29')], [crashing], null).serving).toBe('pending');
+    });
+
+    // Before, a running istiod was served without them; now they decide.
+    it('reads EndpointSlices that failed or have not answered for its cluster as such', () => {
+      const [inCluster] = namespaceInjectors([
+        { cluster: 'a', jsonData: revisionWebhooks('1-29') },
+      ]);
+      const judge = (slices: Parameters<typeof injectorsWithBackends>[3]) =>
+        injectorsWithBackends(
+          [inCluster],
+          answered([istiodService('1-29', 'a')]),
+          answered([{ ...crashing, cluster: 'a' }]),
+          slices
+        )[0].serving;
+      expect(judge(answered([], [{ cluster: 'a', namespace: 'istio-system' }]))).toBe('unreadable');
+      expect(judge({ items: [], failures: [], answeredClusters: ['b'] })).toBe('pending');
+      expect(judge(answered([], [{ cluster: 'b' }]))).toBe('stopped');
+    });
+
+    // A deleted or evicted Pod still answers while it terminates, unless
+    // the call goes to a ready endpoint only.
+    it('is inconclusive while only a terminating endpoint still serves', () => {
+      const slice = istiodSlice('1-29', [false]);
+      (slice.jsonData.endpoints[0] as any).conditions = {
+        ready: false,
+        serving: true,
+        terminating: true,
+      };
+      const judged = serving([istiodService('1-29')], [crashing], [slice]);
+      expect(judged.serving).toBe('inconclusive');
+      expect(injectorsUnconfirmed([judged])).toBe(true);
+      const state: InjectorState = { loading: false, injectors: [judged] };
+      expect(podInjection({ 'istio.io/rev': '1-29' }, {}, undefined, state)).toBe('unchecked');
+      (slice.jsonData.endpoints[0] as any).conditions.serving = false;
+      expect(serving([istiodService('1-29')], [crashing], [slice]).serving).toBe('stopped');
+    });
+
+    // Its Pods left answer for it until they are gone, so their readiness
+    // decides; it is still the one scaled to zero.
+    it('judges one scaled to zero by the Pods it has left', () => {
+      const leaving = istiodDeployment('1-29', 0, { podsLeft: 1, available: false });
+      const judged = serving([istiodService('1-29')], [leaving], [istiodSlice('1-29', [false])]);
+      expect(judged).toMatchObject({
+        serving: 'stopped',
+        stoppedIstiods: ['istio-system/istiod-1-29'],
+      });
+      expect(judged.unavailableIstiods).toBeUndefined();
+      (leaving.jsonData.status as any).readyReplicas = 1;
+      expect(serving([istiodService('1-29')], [leaving], null).serving).toBe('served');
+    });
+
+    // With maxUnavailable as high as replicas the condition stays True with
+    // no Pod available.
+    it('counts one that reports no available Pod while the condition is True', () => {
+      const none = istiodDeployment('1-29', 1, { available: true });
+      (none.jsonData.status as any).readyReplicas = 0;
+      expect(
+        serving([istiodService('1-29')], [none], [istiodSlice('1-29', [false])])
+      ).toMatchObject({
+        serving: 'stopped',
+        unavailableIstiods: [{ istiod: 'istio-system/istiod-1-29' }],
+      });
+    });
+
+    it('is unknown when the Service has no port the webhook calls', () => {
+      const service = istiodService('1-29');
+      service.jsonData.spec.ports = [{ name: 'grpc-xds', port: 15010, targetPort: 15010 }] as any;
+      expect(serving([service], [crashing], [istiodSlice('1-29')]).serving).toBe('unknown');
+    });
+
+    // An HPA scale-up or one restarting replica of several turns the
+    // condition False while a ready Pod still answers: the verdict needs no
+    // EndpointSlices, so it neither waits for them nor fails without them.
+    it('is served while a Pod is ready, whatever the EndpointSlices say', () => {
+      const scaling = istiodDeployment('1-29', 3, { available: false });
+      (scaling.jsonData.status as any).readyReplicas = 2;
+      expect(serving([istiodService('1-29')], [scaling], null).serving).toBe('served');
+      expect(
+        injectorsWithBackends(
+          injectors,
+          answered([istiodService('1-29')]),
+          answered([scaling]),
+          answered([], [{ namespace: 'istio-system' }])
+        )[0].serving
+      ).toBe('served');
+    });
+
+    // During a rolling update the old Pods keep the condition True.
+    it('is served while the condition is True or not reported yet', () => {
+      for (const deployment of [
+        istiodDeployment('1-29', 1, { available: true }),
+        istiodDeployment('1-29', 1),
+      ]) {
+        expect(
+          serving([istiodService('1-29')], [deployment], [istiodSlice('1-29', [false])]).serving
+        ).toBe('served');
+      }
+    });
+
+    it('is served when another istiod behind the Service is available', () => {
+      const second = {
+        ...istiodDeployment('1-29', 1, { available: true }),
+        metadata: { name: 'istiod-1-29-b', namespace: 'istio-system' },
+      };
+      expect(
+        serving([istiodService('1-29')], [crashing, second], [istiodSlice('1-29', [false])]).serving
+      ).toBe('served');
+    });
+
+    it('names one scaled to zero and one not available apart', () => {
+      const scaled = {
+        ...istiodDeployment('1-29', 0),
+        metadata: { name: 'istiod-1-29-b', namespace: 'istio-system' },
+      };
+      expect(
+        serving([istiodService('1-29')], [crashing, scaled], [istiodSlice('1-29', [false])])
+      ).toMatchObject({
+        serving: 'stopped',
+        stoppedIstiods: ['istio-system/istiod-1-29', 'istio-system/istiod-1-29-b'],
+        unavailableIstiods: [
+          { istiod: 'istio-system/istiod-1-29', reason: 'MinimumReplicasUnavailable' },
+        ],
+      });
+    });
+
+    it('rejects new pods like a stopped one when it fails closed', () => {
+      const [injector] = withBackends(
+        injectors,
+        [istiodService('1-29')],
+        [crashing],
+        [istiodSlice('1-29', [false])]
+      );
+      expect(
+        injectionCheck({ 'istio.io/rev': '1-29' }, undefined, {
+          loading: false,
+          injectors: [injector],
+        })
+      ).toBe('stopped');
     });
   });
 
@@ -719,5 +895,64 @@ describe('backendListOf', () => {
     expect(backendListOf(answered, { ...done, notRequested: ['b'] }, [])).toMatchObject({
       answeredClusters: ['a', 'b'],
     });
+  });
+});
+
+describe('stoppedRemedy', () => {
+  it('says what to do by how they are down and how many', () => {
+    expect(stoppedRemedy('scaled-to-zero', 1)).toBe(
+      'Scale it up, or relabel the namespace for a revision whose istiod is available.'
+    );
+    expect(stoppedRemedy('unavailable', 2)).toBe(
+      "Check their Deployments' events and pods to see why no pod is ready, or relabel the namespace for a revision whose istiod is available."
+    );
+    expect(stoppedRemedy('unavailable', 1)).toMatch(/^Check its Deployment's events and pods/);
+    expect(stoppedRemedy('mixed', 2)).toMatch(/^Scale up or repair them, or relabel/);
+  });
+});
+
+describe('the words for stopped istiods', () => {
+  const unavailable = [
+    { istiod: 'ns/c', reason: 'MinimumReplicasUnavailable' },
+    { istiod: 'ns/d' },
+  ];
+
+  it('groups them, scaled to zero first, then by reason', () => {
+    const groups = stoppedIstiodGroups(['ns/d', 'ns/c', 'ns/b', 'ns/a'], unavailable);
+    expect(groups).toEqual([
+      { istiods: ['ns/a', 'ns/b'], unavailable: false },
+      { istiods: ['ns/d'], unavailable: true },
+      { istiods: ['ns/c'], unavailable: true, reason: 'MinimumReplicasUnavailable' },
+    ]);
+    expect(groups.map(stoppedGroupText)).toEqual([
+      'scaled to zero',
+      'not available (no Pod ready)',
+      'not available (MinimumReplicasUnavailable)',
+    ]);
+  });
+
+  it('writes them as one clause', () => {
+    expect(stoppedIstiodsText(stoppedIstiodGroups(['ns/a', 'ns/b']))).toBe(
+      'ns/a, ns/b, which are scaled to zero'
+    );
+    expect(stoppedIstiodsText(stoppedIstiodGroups(['ns/a', 'ns/c'], unavailable))).toBe(
+      'ns/a, which is scaled to zero, and ns/c, which is not available (MinimumReplicasUnavailable)'
+    );
+    expect(
+      stoppedIstiodsText(stoppedIstiodGroups(['ns/a', 'ns/b', 'ns/c', 'ns/d'], unavailable))
+    ).toBe(
+      'ns/a, ns/b, which are scaled to zero; ns/d, which is not available (no Pod ready); and ns/c, which is not available (MinimumReplicasUnavailable)'
+    );
+    expect([0, 1, 2].map(i => groupSeparator(i, 3))).toEqual(['', '; ', '; and ']);
+  });
+
+  it('says how they are down, by count', () => {
+    expect(stoppedHow(['ns/a'])).toBe('scaled-to-zero');
+    expect(stoppedHow(['ns/c', 'ns/d'], unavailable)).toBe('unavailable');
+    expect(stoppedHow(['ns/a', 'ns/c'], unavailable)).toBe('mixed');
+    expect(stoppedIstiodsNoun('scaled-to-zero', 1)).toBe('an istiod scaled to zero');
+    expect(stoppedIstiodsNoun('scaled-to-zero', 2)).toBe('istiods scaled to zero');
+    expect(stoppedIstiodsNoun('unavailable', 1)).toBe('an istiod that is not available');
+    expect(stoppedIstiodsNoun('mixed', 2)).toBe('istiods that are scaled to zero or not available');
   });
 });

@@ -6,7 +6,7 @@ import {
   ztunnelRules,
 } from './analyze';
 import { istiodVersions, IstiodWhere } from './controlPlaneParse';
-import { InjectorState } from './injectionParse';
+import { InjectorState, StoppedHow, stoppedHow } from './injectionParse';
 import { AMBIENT_REDIRECTION, WAYPOINT_FOR, WAYPOINT_INBOUND_BINDING } from './labels';
 import {
   istioInfraRole,
@@ -69,11 +69,16 @@ export type L7Coverage =
       injectorUnverified?: boolean;
       /**
        * The injector that selects the namespace calls an istiod scaled to
-       * zero: new pods are rejected or start without a sidecar, and the
-       * sidecars connected to it get no configuration updates, this policy
-       * included.
+       * zero or not available: new pods are rejected or start without a
+       * sidecar, and the sidecars connected to it get no configuration
+       * updates, this policy included.
        */
       injectorStopped?: boolean;
+      /**
+       * With `injectorStopped`, how many istiods are down and how, and how
+       * many injectors that select the namespace call them.
+       */
+      injectorDown?: { how: StoppedHow; istiods: number; webhooks: number };
       /**
        * With `injectorStopped`, which new pods that holds for, as a clause:
        * the injector's object selector may leave others to one that runs.
@@ -547,7 +552,15 @@ function selectorCoverage(
         ...(ambientPossible && inputs.ambientUnknown ? { ambientUnconfirmed: true } : {}),
         ...(dataPlane.injectorUnverified ? { injectorUnverified: true } : {}),
         ...(dataPlane.injectorStopped
-          ? { injectorStopped: true, injectorEffect: dataPlane.injectorEffect }
+          ? {
+              injectorStopped: true,
+              injectorEffect: dataPlane.injectorEffect,
+              injectorDown: {
+                how: stoppedHow(dataPlane.injectorStopped, dataPlane.injectorUnavailable),
+                istiods: dataPlane.injectorStopped.length,
+                webhooks: dataPlane.injectorStoppedWebhooks ?? 1,
+              },
+            }
           : {}),
         ...(dataPlane.injectorUnchecked ? { injectorUnchecked: true } : {}),
         ...(rootOpen ? { rootUnconfirmed: rootWhy } : {}),
@@ -843,8 +856,13 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
   // Saying "enforced" or "denied" on half-loaded data is the one answer that
   // is never recoverable by looking again, so refuse to answer instead.
   // Whether an istiod runs behind an injector can turn a sidecar verdict
-  // into a warning, so that check waits too.
-  if (loading || inputs.injectors?.injectors.some(injector => injector.serving === 'pending')) {
+  // into a warning, so that check waits too; a targetRef policy is bound to
+  // a waypoint or Gateway, which no injector decides.
+  if (
+    loading ||
+    (policy.attachmentKind !== 'targetRef' &&
+      inputs.injectors?.injectors.some(injector => injector.serving === 'pending'))
+  ) {
     return { state: 'unknown', requirements, reason: 'still reading the mesh state' };
   }
 

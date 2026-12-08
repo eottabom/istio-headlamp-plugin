@@ -20,6 +20,7 @@ import {
   isRunningIstiod,
   istiodDeploymentSummary,
   istiodNamespaces,
+  istiodUnavailable,
   istiodVersion,
   istiodVersions,
   istiodWhere,
@@ -34,6 +35,7 @@ import {
   stoppedMeshConfigNames,
   withIstioSystem,
 } from '../lib/controlPlaneParse';
+import { istiodDeployment } from './injectorFixtures';
 
 // No replica count: read as 1, the count the API server would have set.
 const istiod = (namespace: string, name = 'istiod') => ({
@@ -212,6 +214,71 @@ describe('istiodDeploymentSummary', () => {
         istiod('istio-system', 'istiod-1-30'),
       ])
     ).toEqual({ text: '2 istiod deployments, 1 scaled to zero', stopped: false });
+  });
+
+  // Running, but no Pod ready, so it serves no proxy either.
+  describe('with an istiod that has no Pod available', () => {
+    const down = istiodDeployment('1-30', 1, { available: false });
+    const up = istiodDeployment('1-29', 1, { available: true });
+
+    it('counts it as not available and warns when none is left', () => {
+      expect(istiodDeploymentSummary([down])).toEqual({
+        text: '1 istiod deployment, not available',
+        stopped: true,
+      });
+      expect(istiodDeploymentSummary([down, { ...down }])).toEqual({
+        text: '2 istiod deployments, none available',
+        stopped: true,
+      });
+      expect(istiodDeploymentSummary([down, up])).toEqual({
+        text: '2 istiod deployments, 1 not available',
+        stopped: false,
+      });
+    });
+
+    it('names it next to one scaled to zero', () => {
+      expect(istiodDeploymentSummary([istiodDeployment('1-28', 0), down])).toEqual({
+        text: '2 istiod deployments, 1 scaled to zero, 1 not available',
+        stopped: true,
+      });
+      expect(istiodDeploymentSummary([istiodDeployment('1-28', 0), down, up])).toEqual({
+        text: '3 istiod deployments, 1 scaled to zero, 1 not available',
+        stopped: false,
+      });
+    });
+
+    // Available=False with Pods available: one failing replica of several.
+    it('does not count one that still has a Pod available', () => {
+      const degraded = istiodDeployment('1-30', 3, { available: false });
+      (degraded.jsonData.status as any).readyReplicas = 2;
+      expect(istiodUnavailable(degraded)).toBeUndefined();
+      expect(istiodDeploymentSummary([degraded])).toEqual({
+        text: '1 istiod deployment',
+        stopped: false,
+      });
+    });
+
+    // Scaled to zero before the controller rewrites the condition: counted
+    // once, as scaled to zero, or as running while its Pods are left.
+    it('counts one scaled to zero once, whatever its condition says', () => {
+      expect(istiodDeploymentSummary([istiodDeployment('1-29', 0, { available: false })])).toEqual({
+        text: '1 istiod deployment, scaled to zero',
+        stopped: true,
+      });
+      expect(
+        istiodDeploymentSummary([istiodDeployment('1-29', 0, { available: false, podsLeft: 1 })])
+      ).toEqual({ text: '1 istiod deployment', stopped: false });
+    });
+
+    // Headlamp objects carry `status` as a getter, raw ones as jsonData.
+    it('reads the status from either place', () => {
+      expect(
+        istiodUnavailable({ spec: down.jsonData.spec, status: down.jsonData.status } as any)
+      ).toEqual({
+        reason: 'MinimumReplicasUnavailable',
+      });
+      expect(istiodUnavailable(istiodDeployment('1-30', 1))).toBeUndefined();
+    });
   });
 
   it('calls a control plane with every istiod scaled to zero stopped', () => {
@@ -1219,5 +1286,45 @@ describe('withIstioSystem', () => {
     // The same name in another cluster is another istiod.
     const inB = { ...istiod('istio-system'), cluster: 'b' };
     expect(withIstioSystem([{ ...istiod('istio-system'), cluster: 'a' }], [inB])).toHaveLength(2);
+  });
+});
+
+describe('istiodUnavailable', () => {
+  it('gives the reason only while Available is False', () => {
+    expect(istiodUnavailable(istiodDeployment('1-29', 1, { available: false }))).toEqual({
+      reason: 'MinimumReplicasUnavailable',
+    });
+    expect(istiodUnavailable(istiodDeployment('1-29', 1, { available: true }))).toBeUndefined();
+    expect(istiodUnavailable(istiodDeployment('1-29', 1))).toBeUndefined();
+  });
+
+  it('counts no available Pod only while it is meant to run', () => {
+    const none = istiodDeployment('1-29', 1, { available: true });
+    (none.jsonData.status as any).readyReplicas = 0;
+    expect(istiodUnavailable(none)).toEqual({});
+    const scaled = istiodDeployment('1-29', 0, { available: true, podsLeft: 1 });
+    expect(istiodUnavailable(scaled)).toBeUndefined();
+  });
+
+  // With minReadySeconds a ready Pod answers before it counts as available.
+  it('counts a ready Pod, not an available one', () => {
+    const ready = istiodDeployment('1-29', 1, { available: false });
+    (ready.jsonData.status as any).readyReplicas = 1;
+    expect(istiodUnavailable(ready)).toBeUndefined();
+  });
+
+  it('gives the ReplicaFailure reason while Pods cannot be created', () => {
+    const quota = istiodDeployment('1-29', 1, { available: false });
+    const conditions = quota.jsonData.status.conditions as any[];
+    conditions.push({ type: 'ReplicaFailure', status: 'True', reason: 'FailedCreate' });
+    expect(istiodUnavailable(quota)).toEqual({ reason: 'FailedCreate' });
+    conditions[2].status = 'False';
+    expect(istiodUnavailable(quota)).toEqual({ reason: 'MinimumReplicasUnavailable' });
+  });
+
+  it('gives no reason when the condition has none', () => {
+    const noReason = istiodDeployment('1-29', 1, { available: false });
+    delete (noReason.jsonData.status.conditions![1] as { reason?: string }).reason;
+    expect(istiodUnavailable(noReason)).toEqual({});
   });
 });

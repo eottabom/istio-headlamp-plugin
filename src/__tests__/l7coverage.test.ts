@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { l7Requirements } from '../lib/analyze';
+import { namespaceInjectors } from '../lib/injectionParse';
 import {
   isDryRun,
   istiodTrustDomainSupport,
@@ -12,7 +13,15 @@ import {
 } from '../lib/l7decision';
 import { enforcementLabel } from '../lib/l7label';
 import { AuthorizationRule } from '../resources/types';
-import { unreadable, withDefaultTag, withoutDefaultTag } from './injectorFixtures';
+import {
+  istiodDeployment,
+  istiodService,
+  revisionWebhooks,
+  unreadable,
+  withBackends,
+  withDefaultTag,
+  withoutDefaultTag,
+} from './injectorFixtures';
 
 /**
  * The cases that decide whether this plugin can be trusted for a security
@@ -1295,6 +1304,24 @@ describe('selector policy edge cases', () => {
     });
   });
 
+  // An injector decides a sidecar verdict, never a waypoint's.
+  it('waits for the injectors only where they decide the verdict', () => {
+    const injectors = {
+      loading: false,
+      injectors: withBackends(
+        namespaceInjectors([{ jsonData: revisionWebhooks('1-29') }]),
+        [istiodService('1-29')],
+        [istiodDeployment('1-29', 1, { available: false })],
+        null
+      ),
+    };
+    expect(injectors.injectors[0].serving).toBe('pending');
+    expect(resolveL7Coverage(policy(), { ...READY, injectors }).state).toBe('covered');
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), { ...READY, injectors })
+    ).toMatchObject({ state: 'unknown', reason: 'still reading the mesh state' });
+  });
+
   it('names a namespace-wide policy by its attachment', () => {
     const result = resolveL7Coverage(
       { ...selectorPolicy('DENY', [paths]), attachmentKind: 'namespace' },
@@ -1425,6 +1452,37 @@ describe('selector policy with the injector webhooks', () => {
         injectors: withDefaultTag,
       })
     ).toMatchObject({ state: 'sidecar', ambientPods: true });
+  });
+
+  // Two injectors select the namespace, each calling its own istiod with no
+  // ready Pod: the summary counts both.
+  it('counts the stopped istiods and the injectors that call them', () => {
+    const stopped = (webhook: string, istiod: string) => ({
+      configuration: 'istio-sidecar-injector',
+      webhook,
+      namespaceSelector: { matchLabels: { 'istio-injection': 'enabled' } },
+      service: { namespace: 'istio-system', name: 'istiod', port: 443 },
+      serving: 'stopped' as const,
+      stoppedIstiods: [istiod],
+      unavailableIstiods: [{ istiod }],
+    });
+    const coverage = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      namespaces: SIDECAR_NS,
+      injectors: {
+        loading: false,
+        injectors: [
+          stopped('namespace.sidecar-injector.istio.io', 'istio-system/istiod-a'),
+          stopped('rev.namespace.sidecar-injector.istio.io', 'istio-system/istiod-b'),
+        ],
+      },
+    });
+    expect(coverage).toMatchObject({
+      state: 'sidecar',
+      injectorStopped: true,
+      injectorDown: { how: 'unavailable', istiods: 2, webhooks: 2 },
+    });
+    expect(enforcementLabel(coverage).label).toBe('L7 — sidecars, injector unavailable');
   });
 
   it('says so when the injectors could not be read', () => {

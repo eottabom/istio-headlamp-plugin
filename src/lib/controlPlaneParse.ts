@@ -26,7 +26,11 @@ export function isIstiod(d: {
  */
 interface ReplicaCarrier {
   spec?: { replicas?: number | null } | null;
-  status?: { replicas?: number | null } | null;
+  status?: {
+    replicas?: number | null;
+    readyReplicas?: number | null;
+    conditions?: unknown;
+  } | null;
   // Headlamp types `jsonData.spec` without `replicas`, so it is read loosely.
   jsonData?: any;
 }
@@ -44,6 +48,49 @@ export function isRunningIstiod(d: ReplicaCarrier): boolean {
   const spec = d.spec ?? d.jsonData?.spec;
   const status = d.status ?? d.jsonData?.status;
   return (spec?.replicas ?? 1) > 0 || (status?.replicas ?? 0) > 0;
+}
+
+function deploymentConditions(
+  deployment: ReplicaCarrier
+): { type?: string; status?: string; reason?: string }[] {
+  const status = deployment.status ?? deployment.jsonData?.status;
+  return Array.isArray(status?.conditions) ? status.conditions : [];
+}
+
+/**
+ * Whether an istiod Deployment has a ready Pod to answer calls, as its
+ * status says (`readyReplicas`): taken as so until the status reports the
+ * `Available` condition. A Deployment scaled to zero answers through the
+ * Pods it has left until they are gone, so this holds for it as well.
+ */
+export function istiodAnswers(deployment: ReplicaCarrier): boolean {
+  const status = deployment.status ?? deployment.jsonData?.status;
+  if (!deploymentConditions(deployment).some(c => c?.type === 'Available')) return true;
+  return (status?.readyReplicas ?? 0) > 0;
+}
+
+/**
+ * Whether an istiod Deployment meant to run has no ready Pod to answer
+ * calls, once its status reports the `Available` condition: undefined
+ * otherwise. Ready Pods are the endpoints the Service sends calls to
+ * (EndpointSlice `ready` follows Pod readiness), so `readyReplicas` decides
+ * rather than the condition: the deployment controller sets `Available`
+ * False while fewer Pods are available than `replicas` less
+ * `maxUnavailable` (`calculateStatus`, pkg/controller/deployment/sync.go),
+ * which also holds while an HPA scales up or one replica of several
+ * restarts with the others still serving, and leaves it True with no Pod
+ * when `maxUnavailable` is as high as `replicas`. The reason is the
+ * `ReplicaFailure` condition's when Pods cannot be created (for example
+ * `FailedCreate` over a quota), otherwise the `Available` condition's.
+ */
+export function istiodUnavailable(deployment: ReplicaCarrier): { reason?: string } | undefined {
+  const spec = deployment.spec ?? deployment.jsonData?.spec;
+  if (istiodAnswers(deployment) || (spec?.replicas ?? 1) <= 0) return undefined;
+  const conditions = deploymentConditions(deployment);
+  const available = conditions.find(c => c?.type === 'Available')!;
+  const failure = conditions.find(c => c?.type === 'ReplicaFailure' && c.status === 'True');
+  const reason = failure?.reason ?? (available.status === 'False' ? available.reason : undefined);
+  return reason ? { reason } : {};
 }
 
 /**
@@ -68,8 +115,10 @@ export function hasRunningIstiod(
 }
 
 /**
- * How the Overview counts istiod Deployments: `2 istiod deployments, 1 scaled
- * to zero`. `stopped` when every one is scaled to zero, so none serves proxies.
+ * How the Overview counts istiod Deployments: `3 istiod deployments, 1 scaled
+ * to zero, 1 not available`, where not available is one meant to run with
+ * no ready Pod (`istiodUnavailable`). `stopped` when every one is either,
+ * so none serves proxies.
  */
 export function istiodDeploymentSummary(istiods: ReplicaCarrier[]): {
   text: string;
@@ -77,10 +126,20 @@ export function istiodDeploymentSummary(istiods: ReplicaCarrier[]): {
 } {
   const total = istiods.length;
   const scaledDown = istiods.filter(d => !isRunningIstiod(d)).length;
+  const unavailable = istiods.filter(d => istiodUnavailable(d) !== undefined).length;
   const base = `${total} istiod deployment${total === 1 ? '' : 's'}`;
-  const stopped = total > 0 && scaledDown === total;
-  if (stopped) return { text: `${base}, ${total === 1 ? '' : 'all '}scaled to zero`, stopped };
-  return { text: scaledDown > 0 ? `${base}, ${scaledDown} scaled to zero` : base, stopped };
+  const stopped = total > 0 && scaledDown + unavailable === total;
+  if (stopped && unavailable === 0) {
+    return { text: `${base}, ${total === 1 ? '' : 'all '}scaled to zero`, stopped };
+  }
+  if (stopped && scaledDown === 0) {
+    return { text: `${base}, ${total === 1 ? 'not available' : 'none available'}`, stopped };
+  }
+  const parts = [
+    ...(scaledDown > 0 ? [`${scaledDown} scaled to zero`] : []),
+    ...(unavailable > 0 ? [`${unavailable} not available`] : []),
+  ];
+  return { text: [base, ...parts].join(', '), stopped };
 }
 
 /**

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { appliesToScope, labelSelector, MeshRoot, meshRoot } from '../lib/policyScope';
+import {
+  appliesToScope,
+  labelSelector,
+  MeshRoot,
+  meshRoot,
+  rootUnconfirmedNote,
+} from '../lib/policyScope';
 
 const ROOT: MeshRoot = { state: 'known', namespace: 'istio-system' };
 const app = { app: 'reviews' };
@@ -32,6 +38,33 @@ describe('meshRoot', () => {
     expect(
       meshRoot({ loading: false, rootVerified: false, rootNamespace: 'istio-system' })
     ).toEqual({ state: 'unknown' });
+  });
+
+  it('keeps the roots the istiods may take, once loaded', () => {
+    const open = { rootVerified: false, rootNamespace: 'istio-system', rootCandidates: ['a', 'b'] };
+    expect(meshRoot({ ...open, loading: false })).toEqual({
+      state: 'unknown',
+      candidates: ['a', 'b'],
+    });
+    expect(meshRoot({ ...open, loading: true })).toEqual({ state: 'loading' });
+  });
+});
+
+describe('rootUnconfirmedNote', () => {
+  // A root some istiods take is known; only which proxies it reaches differs.
+  it('says the scope differs by istiod in a root some of them take', () => {
+    const open: MeshRoot = { state: 'unknown', candidates: ['istio-system', 'ops-root'] };
+    expect(rootUnconfirmedNote(open, 'ops-root')).toBe(
+      'Scope differs by istiod: some take this namespace as the mesh root, and others do not.'
+    );
+  });
+
+  it('says the namespace may be the root while the roots are not known', () => {
+    for (const ns of ['ops-root', undefined]) {
+      expect(rootUnconfirmedNote({ state: 'unknown' }, ns)).toBe(
+        'Scope unconfirmed: the mesh root namespace could not be confirmed, and this namespace may be it.'
+      );
+    }
   });
 });
 
@@ -124,6 +157,22 @@ describe('appliesToScope', () => {
     expect(scope('AuthorizationPolicy', 'shop', 'namespace', { state: 'unknown' })).toEqual({
       type: 'namespace',
       namespace: 'shop',
+      rootUnconfirmed: true,
+    });
+  });
+
+  // Every root an istiod may take is known, and shop is none of them.
+  it('keeps the namespace scope as a fact outside every root an istiod may take', () => {
+    const open: MeshRoot = { state: 'unknown', candidates: ['istio-system', 'ops-root'] };
+    expect(scope('AuthorizationPolicy', 'shop', 'selector', open)).toEqual({
+      type: 'selector',
+      namespace: 'shop',
+      labels: app,
+      rootUnconfirmed: false,
+    });
+    expect(scope('AuthorizationPolicy', 'ops-root', 'namespace', open)).toEqual({
+      type: 'namespace',
+      namespace: 'ops-root',
       rootUnconfirmed: true,
     });
   });

@@ -17,7 +17,7 @@
 import type { IstiodWhere } from './controlPlaneParse';
 import { WAYPOINT_GATEWAY_CLASS } from './labels';
 import { istiodWhereWhy } from './meshConfigParse';
-import { MeshRoot } from './policyScope';
+import { mayBeRoot, MeshRoot } from './policyScope';
 
 export const GATEWAY_API_GROUP = 'gateway.networking.k8s.io';
 
@@ -104,10 +104,10 @@ export function policiesForWaypoint<P extends PolicyWithRefs>(
     if (matches.includes('gateway')) {
       result.attached.push({ policy, viaClass: false });
     } else if (matches.includes('gateway-class')) {
-      if (root.state !== 'known') result.unconfirmed.push(policy);
-      else if (policy.metadata.namespace === root.namespace) {
-        result.attached.push({ policy, viaClass: true });
-      }
+      // Only a policy in the root attaches through the class.
+      if (!mayBeRoot(root, policy.metadata.namespace)) return;
+      if (root.state === 'known') result.attached.push({ policy, viaClass: true });
+      else result.unconfirmed.push(policy);
     }
   });
   return result;
@@ -122,6 +122,8 @@ export interface RootContext {
    * `known`, the root may be Istio's default only by guess.
    */
   where: IstiodWhere;
+  /** Why the mesh config leaves the root open (`rootUnconfirmedWhy`), when it does. */
+  why?: string;
 }
 
 /**
@@ -137,5 +139,6 @@ export function waypointRoot(configRoot: MeshRoot, context: RootContext): MeshRo
 export function rootUnknownReason(configRoot: MeshRoot, context: RootContext): string {
   if (context.clusters > 1) return 'is not read per cluster while several clusters are selected';
   if (context.where !== 'known') return `cannot be confirmed: ${istiodWhereWhy(context.where)}`;
-  return configRoot.state === 'loading' ? 'is still being read' : 'could not be confirmed';
+  if (configRoot.state === 'loading') return 'is still being read';
+  return context.why ? `could not be confirmed: ${context.why}` : 'could not be confirmed';
 }

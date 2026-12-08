@@ -91,6 +91,12 @@ export type L7Coverage =
        * workloads in every namespace; the root's own labels say nothing.
        */
       scope?: 'mesh';
+      /**
+       * Why the mesh root is not confirmed, when this namespace may be it: as
+       * the root the policy would reach matching workloads in every
+       * namespace, still through their sidecars, since no ztunnel runs.
+       */
+      rootUnconfirmed?: string;
     }
   /** The targets attach to programmed, addressed waypoint or gateway proxies. */
   | { state: 'covered'; requirements: string[]; via: string[]; through: 'waypoint' | 'gateway' }
@@ -272,6 +278,10 @@ export interface L7Inputs {
   rootVerified?: boolean;
   /** How far the namespace istiod runs in is known (`istiodWhere`); unset counts as `known`. */
   istiodWhere?: IstiodWhere;
+  /** Why the root is not confirmed (`rootUnconfirmedWhy`); unset reads it from `istiodWhere`. */
+  rootWhy?: string;
+  /** Every root an istiod may take, when that is all that keeps the root open. */
+  rootCandidates?: string[];
   /**
    * Which proxies the cluster's istiod hands trust domains to
    * ({@link trustDomainSupport}). Unset counts as `unknown`.
@@ -480,17 +490,24 @@ function selectorCoverage(
   // A policy in the root namespace reaches every namespace, its selector
   // included. With the root unconfirmed, this namespace may be the root and
   // the policy mesh-wide, so neither data plane can be named.
-  // Without ztunnel every workload enforces it in its sidecar, root or not.
+  // Where istiods take different roots, every one they take is a root for
+  // some proxies, so a policy there is unknown with or without ztunnel, and
+  // one outside all of them is not mesh-wide. With the roots not known, only
+  // the guessed root is held back where there is no ztunnel: every workload
+  // enforces it in its sidecar, root or not, and only its reach stays open.
+  const candidates = inputs.rootCandidates;
+  const rootWhy = inputs.rootWhy ?? rootUnconfirmedWhy(inputs.istiodWhere ?? 'known');
+  const rootOpen = inputs.rootVerified === false && !candidates;
   if (
     inputs.rootVerified === false &&
-    (policyNs === inputs.rootNamespace || inputs.ambientEnabled || inputs.ambientUnknown)
+    (candidates
+      ? candidates.includes(policyNs ?? '')
+      : policyNs === inputs.rootNamespace || inputs.ambientEnabled || inputs.ambientUnknown)
   ) {
     return {
       state: 'unknown',
       requirements,
-      reason: `the mesh root namespace is not confirmed (${rootUnconfirmedWhy(
-        inputs.istiodWhere ?? 'known'
-      )}), so whether this policy applies mesh-wide is unknown`,
+      reason: `the mesh root namespace is not confirmed (${rootWhy}), so whether this policy applies mesh-wide is unknown`,
     };
   }
 
@@ -533,6 +550,7 @@ function selectorCoverage(
           ? { injectorStopped: true, injectorEffect: dataPlane.injectorEffect }
           : {}),
         ...(dataPlane.injectorUnchecked ? { injectorUnchecked: true } : {}),
+        ...(rootOpen ? { rootUnconfirmed: rootWhy } : {}),
       };
     }
     case 'ambient':
@@ -555,7 +573,14 @@ function selectorCoverage(
       return {
         state: 'unknown',
         requirements,
-        reason: `namespace ${policyNs} is not in the mesh (${dataPlane.reason}), so only workloads that join it on their own are covered`,
+        reason: `namespace ${policyNs} is not in the mesh (${
+          dataPlane.reason
+        }), so only workloads that join it on their own are covered${
+          // As the root it would reach every workload, and the root is open.
+          rootOpen
+            ? `, unless it is the mesh root namespace, which is not confirmed (${rootWhy})`
+            : ''
+        }`,
       };
   }
 }

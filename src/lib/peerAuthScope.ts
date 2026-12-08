@@ -1,4 +1,5 @@
 import { ListState } from './access';
+import { AppliesToScope, mayBeRoot, MeshRoot, someTakeAsRoot } from './policyScope';
 import { LIMITED_BY_SETTINGS } from './readScope';
 
 /**
@@ -19,19 +20,25 @@ import { LIMITED_BY_SETTINGS } from './readScope';
  */
 export function peerAuthenticationScope(
   pa: { metadata: { namespace?: string }; selectorLabels?: Record<string, string> },
-  rootNamespace: string | null
+  root: MeshRoot
 ): string {
-  if (rootNamespace === null) return 'Cannot determine (mesh root namespace unreadable)';
+  const namespace = pa.metadata.namespace;
   const hasSelector = Boolean(pa.selectorLabels && Object.keys(pa.selectorLabels).length > 0);
+  // Outside every root an istiod may take, the namespace is not the root.
+  const inRoot = root.state === 'known' && root.namespace === namespace;
+  if (!inRoot && mayBeRoot(root, namespace)) {
+    // Istiods that take different roots each apply it their own way.
+    if (someTakeAsRoot(root, namespace)) {
+      return hasSelector
+        ? 'Selected workloads, but ignored by the istiods that take this namespace as the root'
+        : `Namespace ${namespace}, but mesh-wide for the istiods that take it as the root`;
+    }
+    return 'Cannot determine (mesh root namespace not confirmed)';
+  }
   if (hasSelector) {
-    return pa.metadata.namespace === rootNamespace
-      ? 'Ignored (workload selector in root namespace)'
-      : 'Selected workloads';
+    return inRoot ? 'Ignored (workload selector in root namespace)' : 'Selected workloads';
   }
-  if (pa.metadata.namespace === rootNamespace) {
-    return 'Mesh-wide (root namespace, no selector)';
-  }
-  return `Namespace ${pa.metadata.namespace}`;
+  return inRoot ? 'Mesh-wide (root namespace, no selector)' : `Namespace ${namespace}`;
 }
 
 /** One namespace's PeerAuthentications and how far its list can be trusted. */
@@ -112,6 +119,22 @@ export function peerAuthPrecedence<P extends Mtls>(
     return { state: 'in-effect', ignored: wide.slice(1) };
   }
   return { state: 'ignored', oldest };
+}
+
+/**
+ * Whether the mode of a PeerAuthentication is said only conditionally: while
+ * the older duplicates cannot be read, or while its selector may sit in the
+ * mesh root, where istiod drops it (`selectorMayBeIgnored`).
+ */
+export function peerAuthModeHedge(
+  scope: AppliesToScope,
+  precedence: PeerAuthPrecedence<unknown>
+): { conditional: boolean; selectorMayBeIgnored: boolean } {
+  const selectorMayBeIgnored = scope.type === 'selector' && scope.rootUnconfirmed;
+  return {
+    conditional: precedence.state === 'unconfirmed' || selectorMayBeIgnored,
+    selectorMayBeIgnored,
+  };
 }
 
 export type EffectiveMtls<P> =

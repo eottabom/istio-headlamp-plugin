@@ -4,7 +4,12 @@ import { Box, Chip, Link as MuiLink, Tooltip, Typography } from '@mui/material';
 import { ReactNode } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import { MeshMode, MeshState } from '../../lib/mesh';
-import { AppliesToScope, appliesToScope, MeshRoot } from '../../lib/policyScope';
+import {
+  AppliesToScope,
+  appliesToScope,
+  MeshRoot,
+  rootUnconfirmedNote,
+} from '../../lib/policyScope';
 import { IstioObject } from '../../resources/base';
 import { LabelPairs } from './SpecSection';
 
@@ -65,16 +70,22 @@ export function AppliesTo({
   });
   return (
     <Box>
-      <ScopeView scope={scope} resource={resource} />
+      <ScopeView scope={scope} resource={resource} root={root} />
       {note}
     </Box>
   );
 }
 
-const ROOT_UNCONFIRMED =
-  'Scope unconfirmed: the mesh root namespace could not be confirmed, and this namespace may be it.';
-
-function ScopeView({ scope, resource }: { scope: AppliesToScope; resource: IstioObject }) {
+function ScopeView({
+  scope,
+  resource,
+  root,
+}: {
+  scope: AppliesToScope;
+  resource: IstioObject;
+  root: MeshRoot;
+}) {
+  const rootNote = rootUnconfirmedNote(root, resource.metadata.namespace);
   const caption = (text: string) => (
     <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
       {text}
@@ -101,7 +112,7 @@ function ScopeView({ scope, resource }: { scope: AppliesToScope; resource: Istio
           <Typography variant="body2">
             All workloads in namespace <b>{scope.namespace}</b>
           </Typography>
-          {scope.rootUnconfirmed && caption(ROOT_UNCONFIRMED)}
+          {scope.rootUnconfirmed && caption(rootNote)}
         </Box>
       );
     case 'selector':
@@ -111,7 +122,7 @@ function ScopeView({ scope, resource }: { scope: AppliesToScope; resource: Istio
             Workloads in <b>{scope.namespace}</b> matching:
           </Typography>
           <LabelPairs labels={scope.labels} />
-          {scope.rootUnconfirmed && caption(ROOT_UNCONFIRMED)}
+          {scope.rootUnconfirmed && caption(rootNote)}
         </Box>
       );
     case 'mesh':

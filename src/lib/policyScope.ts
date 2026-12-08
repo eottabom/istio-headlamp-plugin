@@ -9,8 +9,11 @@
 /** The mesh root namespace as far as it is known. */
 export type MeshRoot =
   | { state: 'loading' }
-  /** Not readable, or the per-revision mesh configs disagree. */
-  | { state: 'unknown' }
+  /**
+   * Not readable, or the mesh configs disagree. `candidates`, when set, are
+   * every root an istiod may take, so no other namespace is one.
+   */
+  | { state: 'unknown'; candidates?: string[] }
   | { state: 'known'; namespace: string };
 
 /**
@@ -22,14 +25,36 @@ export function meshRoot(config: {
   loading: boolean;
   rootVerified: boolean;
   rootNamespace: string;
+  rootCandidates?: string[];
 }): MeshRoot {
   if (config.rootVerified) return { state: 'known', namespace: config.rootNamespace };
-  return config.loading ? { state: 'loading' } : { state: 'unknown' };
+  if (config.loading) return { state: 'loading' };
+  return config.rootCandidates
+    ? { state: 'unknown', candidates: config.rootCandidates }
+    : { state: 'unknown' };
 }
 
-/** The root namespace when it is known, otherwise null. */
-export function knownRoot(root: MeshRoot): string | null {
-  return root.state === 'known' ? root.namespace : null;
+/** Whether `namespace` may be the mesh root: it is, or the root is not known to be another. */
+export function mayBeRoot(root: MeshRoot, namespace: string | undefined): boolean {
+  if (root.state === 'known') return root.namespace === namespace;
+  if (root.state === 'unknown' && root.candidates) {
+    return namespace !== undefined && root.candidates.includes(namespace);
+  }
+  return true;
+}
+
+/** Whether some istiod takes `namespace` as its root while others take another. */
+export function someTakeAsRoot(root: MeshRoot, namespace: string | undefined): boolean {
+  return (
+    root.state === 'unknown' && namespace !== undefined && !!root.candidates?.includes(namespace)
+  );
+}
+
+/** The note under a scope the mesh root leaves open (`rootUnconfirmed`). */
+export function rootUnconfirmedNote(root: MeshRoot, namespace: string | undefined): string {
+  return someTakeAsRoot(root, namespace)
+    ? 'Scope differs by istiod: some take this namespace as the mesh root, and others do not.'
+    : 'Scope unconfirmed: the mesh root namespace could not be confirmed, and this namespace may be it.';
 }
 
 interface RootRule {
@@ -94,7 +119,8 @@ export function appliesToScope(input: {
   if (attachment === 'targetRef') return { type: 'targetRef' };
   const rule = kind ? ROOT_RULES[kind] : undefined;
   if (rule && root.state === 'loading') return { type: 'pending' };
-  const rootUnconfirmed = Boolean(rule) && root.state === 'unknown';
+  // Outside every root an istiod may take, the namespace scope is a fact.
+  const rootUnconfirmed = Boolean(rule) && root.state === 'unknown' && mayBeRoot(root, namespace);
   const inRoot = Boolean(rule) && root.state === 'known' && root.namespace === namespace;
 
   if (attachment === 'selector') {

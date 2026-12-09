@@ -19,7 +19,7 @@ import {
 } from '../lib/trafficGraph';
 import { Flow, OUTSIDE_IN, OUTSIDE_OUT } from '../lib/trafficParse';
 
-const all = new Set<EdgeKind>(['mtls', 'no-mtls']);
+const all = new Set<EdgeKind>(['mtls', 'no-mtls', 'unknown']);
 const top: GraphView = { namespaces: new Set(), kinds: all };
 const inside = (...ns: string[]): GraphView => ({ namespaces: new Set(ns), kinds: all });
 const flow = (source: string, target: string, security: Flow['security'], bytesPerSec = 1) => ({
@@ -402,11 +402,12 @@ describe('an opened namespace', () => {
 });
 
 describe('bySecurity', () => {
-  it('sums rows per security, both always there', () => {
+  it('sums rows per security, every security always there', () => {
     const rows = [
       { kind: 'mtls' as const, rate: 2 },
       { kind: 'mtls' as const, rate: 3 },
+      { kind: 'unknown' as const, rate: 4 },
     ];
-    expect(bySecurity(rows)).toEqual({ mtls: 5, 'no-mtls': 0 });
+    expect(bySecurity(rows)).toEqual({ mtls: 5, 'no-mtls': 0, unknown: 4 });
   });
 });

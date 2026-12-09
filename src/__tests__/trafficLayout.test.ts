@@ -1,14 +1,21 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { buildGraph, EdgeKind, GraphView } from '../lib/trafficGraph';
 import {
+  ARROW,
+  ARROW_MIN,
   Box,
   BOX_PAD,
   BOX_TITLE,
+  drawRoute,
   edgePath,
   groupId,
+  LABEL_H,
+  LABEL_W,
   layoutGraph,
   NODE_H,
   NODE_W,
+  Route,
 } from '../lib/trafficLayout';
 import { Flow, OUTSIDE_IN } from '../lib/trafficParse';
 
@@ -24,6 +31,60 @@ const flow = (source: string, target: string, security: Flow['security'] = 'mtls
 });
 const overlap = (p: Box, q: Box) =>
   p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h;
+
+/** Points along an SVG path of M, L and C commands. */
+function sample(path: string) {
+  const out: { x: number; y: number }[] = [];
+  const cmds = [...path.matchAll(/([MLC])([^MLC]*)/g)];
+  let cur = { x: 0, y: 0 };
+  for (const [, c, args] of cmds) {
+    const n = args.trim().split(/[ ,]+/).map(Number);
+    if (c === 'C') {
+      const steps = Math.ceil(Math.hypot(n[4] - cur.x, n[5] - cur.y) / 4);
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const k = [(1 - t) ** 3, 3 * (1 - t) ** 2 * t, 3 * (1 - t) * t * t, t ** 3];
+        out.push({
+          x: k[0] * cur.x + k[1] * n[0] + k[2] * n[2] + k[3] * n[4],
+          y: k[0] * cur.y + k[1] * n[1] + k[2] * n[3] + k[3] * n[5],
+        });
+      }
+      cur = { x: n[4], y: n[5] };
+    } else {
+      const next = { x: n[0], y: n[1] };
+      if (c === 'L')
+        for (let i = 1; i <= 8; i++)
+          out.push({
+            x: cur.x + ((next.x - cur.x) * i) / 8,
+            y: cur.y + ((next.y - cur.y) * i) / 8,
+          });
+      else out.push(next);
+      cur = next;
+    }
+  }
+  return out;
+}
+
+const inNode = (p: { x: number; y: number }, nodes: { x: number; y: number }[]) =>
+  nodes.some(
+    n => p.x > n.x + 1 && p.x < n.x + NODE_W - 1 && p.y > n.y + 1 && p.y < n.y + NODE_H - 1
+  );
+
+/** Graphs of up to 5 namespaces, some flows both with and without mTLS. */
+function randomGraphs(runs: number, first = 7) {
+  let seed = first;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  return Array.from({ length: runs }, () => {
+    const ns = Array.from({ length: 2 + Math.floor(rnd() * 4) }, (_, i) => `n${i}`);
+    const peer = () => `${ns[Math.floor(rnd() * ns.length)]}/w${Math.floor(rnd() * 5)}`;
+    const flows = Array.from({ length: 3 + Math.floor(rnd() * 25) }, () =>
+      rnd() < 0.1
+        ? flow(OUTSIDE_IN, peer(), 'no-mtls')
+        : flow(peer(), peer(), rnd() < 0.3 ? 'no-mtls' : 'mtls')
+    );
+    return buildGraph(flows, inside(...ns.slice(0, 1 + Math.floor(rnd() * ns.length))));
+  });
+}
 
 describe('namespace boxes', () => {
   it('hug their workloads, with room for the title', () => {
@@ -43,15 +104,7 @@ describe('namespace boxes', () => {
 
   // Boxes built from their workloads plus a margin used to overlap on such graphs.
   it('never overlap each other or a node of another namespace, on random graphs', () => {
-    let seed = 1;
-    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-    for (let run = 0; run < 100; run++) {
-      const ns = Array.from({ length: 2 + Math.floor(rnd() * 4) }, (_, i) => `n${i}`);
-      const peer = () => `${ns[Math.floor(rnd() * ns.length)]}/w${Math.floor(rnd() * 5)}`;
-      const flows = Array.from({ length: 3 + Math.floor(rnd() * 25) }, () =>
-        rnd() < 0.1 ? flow(OUTSIDE_IN, peer(), 'no-mtls') : flow(peer(), peer())
-      );
-      const g = buildGraph(flows, inside(...ns.slice(0, 1 + Math.floor(rnd() * ns.length))));
+    for (const g of randomGraphs(100, 1)) {
       const { nodes, groups } = layoutGraph(g);
       const boxes = [...groups.entries()];
       boxes.forEach(([, a], i) =>
@@ -68,33 +121,336 @@ describe('namespace boxes', () => {
   });
 });
 
+describe('rows', () => {
+  // dagre leaves room for the borders of namespace boxes between ranks, which made
+  // the map twice as tall.
+  it('stay close together, boxes or not', () => {
+    const g = buildGraph([flow('a/x', 'b/y'), flow('b/y', 'c/z')], inside('a', 'b', 'c'));
+    const { nodes } = layoutGraph(g);
+    const ys = ['a/x', 'b/y', 'c/z'].map(id => nodes.get(id)!.y);
+    expect(ys[1] - ys[0]).toBeLessThanOrEqual(NODE_H + 200);
+    expect(ys[2] - ys[1]).toBeLessThanOrEqual(NODE_H + 200);
+  });
+});
+
 describe('edgePath', () => {
-  it('leaves the source on the right and reaches the target on the left, flat', () => {
-    const { path, mid } = edgePath({ x: 0, y: 0 }, { x: 400, y: 100 }, [
-      { x: 10, y: 5 },
-      { x: 200, y: 50 },
-      { x: 390, y: 95 },
-    ]);
-    expect(path).toMatch(/^M 0,0 L [\d.]+,0 C [\d.]+,0 /);
-    expect(path.endsWith(' L 400,100')).toBe(true);
-    expect(mid).toEqual({ x: 200, y: 50 });
+  it('heads straight down out of the source and into the target, through its route', () => {
+    const { path } = edgePath({ x: 0, y: 0 }, { x: 100, y: 400 }, [{ x: 50, y: 200 }]);
+    expect(path).toBe('M 0,0 C 0,100 33.3,133.3 50,200 C 66.7,266.7 100,300 100,400');
   });
 
   it('never goes past its route, so no bumps where it turns', () => {
-    const { path } = edgePath({ x: 0, y: 0 }, { x: 600, y: 0 }, [
-      { x: 0, y: 0 },
+    const { path } = edgePath({ x: 0, y: 0 }, { x: 0, y: 600 }, [
       { x: 200, y: 200 },
-      { x: 400, y: -200 },
-      { x: 600, y: 0 },
+      { x: -200, y: 400 },
     ]);
-    const ys = [...path.matchAll(/(-?[\d.]+),(-?[\d.]+)/g)].map(m => Number(m[2]));
-    expect(Math.max(...ys)).toBeLessThanOrEqual(200);
-    expect(Math.min(...ys)).toBeGreaterThanOrEqual(-200);
+    const xs = sample(path).map(p => p.x);
+    expect(Math.max(...xs)).toBeLessThanOrEqual(200);
+    expect(Math.min(...xs)).toBeGreaterThanOrEqual(-200);
   });
 
-  it('gives every edge the route dagre found', () => {
-    const g = buildGraph([flow('a/x', 'a/y'), flow('b/z', 'a/x')], inside('a'));
-    const { edges } = layoutGraph(g);
-    for (const e of g.edges) expect(edges.get(e.id)?.length).toBeGreaterThan(1);
+  // A backward edge used to turn round below its source and above its target, square.
+  it('climbs out of the side of its source and into the side of its target, leaning', () => {
+    const { path } = edgePath(
+      { x: 0, y: 400 },
+      { x: 9, y: 9 },
+      [
+        { x: 40, y: 300 },
+        { x: 40, y: 100 },
+      ],
+      [1, -1]
+    );
+    expect(path.startsWith('M 0,400 C 33.3,366.7')).toBe(true);
+    const pts = sample(path);
+    pts.slice(1).forEach((p, i) => expect(p.y).toBeLessThan(pts[i].y));
+    for (const p of pts.slice(1)) expect(p.x).toBeGreaterThan(0);
+  });
+});
+
+/** The path of an edge, as TrafficEdgeView draws it. */
+function drawn(
+  layout: ReturnType<typeof layoutGraph>,
+  e: { id: string; source: string; target: string }
+) {
+  return drawRoute(layout.edges.get(e.id)!).path;
+}
+
+/** x where a drawn path first crosses a height, if it does. */
+function crossing(points: { x: number; y: number }[], y: number) {
+  for (let i = 1; i < points.length; i++) {
+    const [a, b] = [points[i - 1], points[i]];
+    if ((a.y - y) * (b.y - y) <= 0 && a.y !== b.y)
+      return a.x + ((b.x - a.x) * (y - a.y)) / (b.y - a.y);
+  }
+  return undefined;
+}
+
+const labelsOverlap = (p: { x: number; y: number }, q: { x: number; y: number }) =>
+  Math.abs(p.x - q.x) < LABEL_W && Math.abs(p.y - q.y) < LABEL_H;
+
+describe('edge routes', () => {
+  // Edges used to cut across the nodes dagre had routed them around, and edges drawn
+  // backwards across both their ends.
+  it('keep edges out of every node, either way, on random graphs', () => {
+    const hits: string[] = [];
+    for (const g of randomGraphs(60)) {
+      const layout = layoutGraph(g);
+      const all = [...layout.nodes.values()];
+      for (const e of g.edges)
+        if (sample(drawn(layout, e)).some(p => inNode(p, all))) hits.push(e.id);
+    }
+    expect(hits).toEqual([]);
+  });
+
+  it('come back up beside their ends when two workloads call each other', () => {
+    const g = buildGraph(
+      [flow('a/x', 'a/y'), flow('a/y', 'a/x'), flow('a/y', 'a/x', 'no-mtls')],
+      inside('a')
+    );
+    const layout = layoutGraph(g);
+    const all = [...layout.nodes.values()];
+    expect(all[0].x).toBe(all[1].x);
+    for (const e of g.edges)
+      expect(sample(drawn(layout, e)).filter(p => inNode(p, all))).toEqual([]);
+    const [p, q] = g.edges.filter(e => e.source === 'a/y').map(e => layout.edges.get(e.id)!.label);
+    expect(labelsOverlap(p, q)).toBe(false);
+  });
+
+  // A box spans the rows between its first and last workload, rows without one too.
+  // Only a box over both ends' rows, with the ends on either side, cannot be gone round.
+  it('go round the boxes of other namespaces where they can, on random graphs', () => {
+    const hits: string[] = [];
+    for (const g of randomGraphs(60)) {
+      const layout = layoutGraph(g);
+      const box = (id: string) => groupId(g.nodes.find(n => n.id === id)!.namespace ?? '');
+      for (const e of g.edges) {
+        const [s, t] = [layout.nodes.get(e.source)!, layout.nodes.get(e.target)!];
+        const pts = sample(drawn(layout, e));
+        for (const [id, b] of layout.groups) {
+          if (id === box(e.source) || id === box(e.target)) continue;
+          const over = (y: number) => b.y < y + NODE_H && b.y + b.h > y;
+          const side = (n: { x: number }) => n.x + NODE_W / 2 < b.x + b.w / 2;
+          if (over(s.y) && over(t.y) && side(s) !== side(t)) continue;
+          const inBox = (p: { x: number; y: number }) =>
+            p.x > b.x + 1 && p.x < b.x + b.w - 1 && p.y > b.y + 1 && p.y < b.y + b.h - 1;
+          if (pts.some(inBox)) hits.push(`${e.id} ${id}`);
+        }
+      }
+    }
+    expect(hits).toEqual([]);
+  });
+
+  // Lanes pushed past the side of a gap were clamped back onto each other.
+  it('never pass a row at the same place as another edge, on random graphs', () => {
+    const same: string[] = [];
+    for (const g of randomGraphs(60)) {
+      const layout = layoutGraph(g);
+      const paths = g.edges.map(e => ({
+        id: e.id,
+        points: sample(drawn(layout, e)),
+        ends: [layout.edges.get(e.id)!.from.y, layout.edges.get(e.id)!.tip.y],
+      }));
+      for (const top of new Set([...layout.nodes.values()].map(n => n.y))) {
+        // Edges drawn backwards end on the side of a node, those leaving at one point.
+        const list = paths
+          .filter(({ ends }) => ends.every(y => y <= top || y >= top + NODE_H))
+          .map(({ id, points }) => ({ id, x: crossing(points, top + NODE_H / 2) }))
+          .filter((c): c is { id: string; x: number } => c.x !== undefined);
+        list.forEach((a, i) =>
+          list.slice(i + 1).forEach(b => Math.abs(a.x - b.x) < 1 && same.push(`${a.id} ${b.id}`))
+        );
+      }
+    }
+    expect(same).toEqual([]);
+  });
+
+  // Rates show on the edges of the selected node: those of one node must not cover
+  // each other, nor any node.
+  it('show the rates of each node apart and off the nodes and titles, on random graphs', () => {
+    const bad: string[] = [];
+    for (const g of randomGraphs(60)) {
+      const layout = layoutGraph(g);
+      const all = [...layout.nodes.values()];
+      const label = (id: string) => layout.edges.get(id)!.label;
+      for (const n of g.nodes) {
+        const mine = g.edges.filter(e => e.source === n.id || e.target === n.id).map(e => e.id);
+        mine.forEach((a, i) =>
+          mine.slice(i + 1).forEach(b => labelsOverlap(label(a), label(b)) && bad.push(`${a} ${b}`))
+        );
+      }
+      for (const e of g.edges) {
+        const p = label(e.id);
+        const on = all.some(
+          c =>
+            Math.abs(p.x - c.x - NODE_W / 2) < (LABEL_W + NODE_W) / 2 &&
+            Math.abs(p.y - c.y - NODE_H / 2) < (LABEL_H + NODE_H) / 2
+        );
+        if (on) bad.push(e.id);
+        // Namespace titles are drawn above the rates.
+        const titles = [...layout.groups.values()].map(b => ({ ...b, h: BOX_TITLE }));
+        const box = { x: p.x - LABEL_W / 2, y: p.y - LABEL_H / 2, w: LABEL_W, h: LABEL_H };
+        if (titles.some(t => overlap(box, t))) bad.push(`${e.id} title`);
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
+  // Each edge used to bow out on its own, so long edges bunched up and crossed.
+  it('pass a row side by side, a lane apart and clear of its nodes', () => {
+    const g = buildGraph(
+      [flow('a/x', 'a/y'), flow('a/y', 'a/z'), flow('a/x', 'a/z'), flow('a/x', 'a/z', 'no-mtls')],
+      inside('a')
+    );
+    const layout = layoutGraph(g);
+    const y = layout.nodes.get('a/y')!;
+    const long = g.edges.filter(e => e.source === 'a/x' && e.target === 'a/z');
+    const [p, q] = long.map(e => crossing(sample(drawn(layout, e)), y.y + NODE_H / 2)!);
+    // In a shared gap each keeps to its lane, give or take a quarter of a lane.
+    expect(Math.abs(p - q)).toBeGreaterThanOrEqual(5);
+    for (const v of [p, q]) expect(v < y.x - 19 || v > y.x + NODE_W + 19).toBe(true);
+  });
+
+  // On this graph an earlier curve cut the corner of a node.
+  it('stay clear of the nodes on a graph where a curve once cut a corner', () => {
+    const pairs = [
+      ['n4/w1', 'n3/w4'],
+      ['n3/w0', 'n3/w0'],
+      ['n3/w0', 'n3/w3'],
+      ['n0/w1', 'n2/w3'],
+      ['n4/w4', 'n4/w2'],
+      ['n1/w3', 'n0/w0'],
+      ['n1/w3', 'n3/w3'],
+      ['n4/w1', 'n2/w0'],
+      ['n0/w1', 'n1/w1'],
+      ['n4/w1', 'n1/w0'],
+      ['n4/w4', 'n3/w1'],
+      ['n4/w0', 'n3/w1'],
+      ['n4/w0', 'n0/w3'],
+      ['n0/w0', 'n3/w0'],
+      ['n2/w4', 'n1/w1'],
+    ];
+    const g = buildGraph(
+      pairs.map(([s, t]) => flow(s, t)),
+      inside('n0', 'n1', 'n2', 'n3', 'n4')
+    );
+    const layout = layoutGraph(g);
+    const all = [...layout.nodes.values()];
+    const hits = g.edges
+      .filter(e => layout.nodes.get(e.target)!.y > layout.nodes.get(e.source)!.y)
+      .flatMap(e => sample(drawn(layout, e)).filter(p => inNode(p, all)));
+    expect(hits).toEqual([]);
+  });
+
+  // They used to share one point, and so one arrowhead.
+  it('arrive apart on a node, on its edge, their arrowheads apart', () => {
+    const fanIn = buildGraph(
+      Array.from({ length: 11 }, (_, i) => [
+        flow(`b/w${i}`, 'a/x'),
+        flow(`b/w${i}`, 'a/x', 'no-mtls'),
+      ]).flat(),
+      inside('a', 'b')
+    );
+    expect(fanIn.edges.length).toBe(22);
+    for (const g of [fanIn, ...randomGraphs(20)]) {
+      const { nodes, edges } = layoutGraph(g);
+      const byNode = new Map<string, Route[]>();
+      for (const e of g.edges)
+        byNode.set(e.target, [...(byNode.get(e.target) ?? []), edges.get(e.id)!]);
+      for (const [id, routes] of byNode) {
+        const n = nodes.get(id)!;
+        for (const { tip } of routes) {
+          const onTop = tip.y === n.y && tip.x > n.x && tip.x < n.x + NODE_W;
+          const onSide = (tip.x === n.x || tip.x === n.x + NODE_W) && tip.y > n.y;
+          expect(onTop || (onSide && tip.y < n.y + NODE_H)).toBe(true);
+        }
+        // Across the way they point: with its stroke an arrowhead is a pixel wider
+        // than `arrow`.
+        routes.forEach((r, i) =>
+          routes.slice(i + 1).forEach(q => {
+            const n2 = Math.hypot(1, r.ends[1]);
+            const d = { x: r.ends[1] / n2, y: (r.tip.y > r.from.y ? 1 : -1) / n2 };
+            const v = { x: q.tip.x - r.tip.x, y: q.tip.y - r.tip.y };
+            const apart = Math.abs(v.x * d.y - v.y * d.x);
+            const same = q.tip.y === r.tip.y || q.tip.x === r.tip.x;
+            if (same) expect(apart).toBeGreaterThan(Math.max(r.arrow, q.arrow) + 1);
+          })
+        );
+      }
+    }
+    expect(layoutGraph(fanIn).edges.values().next().value!.arrow).toBeLessThan(ARROW);
+    // However many arrive, an arrowhead stays big enough to show the way traffic goes.
+    const crowd = buildGraph(
+      Array.from({ length: 60 }, (_, i) => [
+        flow(`b/w${i}`, 'a/x'),
+        flow(`b/w${i}`, 'a/x', 'no-mtls'),
+      ]).flat(),
+      inside('a', 'b')
+    );
+    for (const r of layoutGraph(crowd).edges.values()) expect(r.arrow).toBe(ARROW_MIN);
+  });
+
+  // Edges drawn backwards used to turn square below their source and above their target.
+  it('come back up out of the side of a node and into the side of another', () => {
+    const g = buildGraph(
+      [flow('a/x', 'a/y'), flow('a/y', 'a/z'), flow('a/z', 'a/x'), flow('a/y', 'a/x')],
+      inside('a')
+    );
+    const layout = layoutGraph(g);
+    let back = 0;
+    for (const e of g.edges) {
+      const r = layout.edges.get(e.id)!;
+      if (r.tip.y > r.from.y) continue;
+      back++;
+      const [s, t] = [layout.nodes.get(e.source)!, layout.nodes.get(e.target)!];
+      expect([s.x, s.x + NODE_W]).toContain(r.from.x);
+      expect([t.x, t.x + NODE_W]).toContain(r.tip.x);
+      // It only ever climbs.
+      const pts = sample(drawRoute(r).path);
+      pts.slice(1).forEach((p, i) => expect(p.y).toBeLessThanOrEqual(pts[i].y + 0.01));
+    }
+    expect(back).toBe(2);
+  });
+
+  // The arrowhead and the rate are worked out apart from the line: they must stay on it.
+  it('draw the arrowhead at the tip and the rate on the line, either way, on random graphs', () => {
+    for (const g of randomGraphs(30)) {
+      const layout = layoutGraph(g);
+      for (const e of g.edges) {
+        const r = layout.edges.get(e.id)!;
+        const { path, head } = drawRoute(r);
+        const corners = [...head.matchAll(/(-?[\d.]+),(-?[\d.]+)/g)].map(m => ({
+          x: Number(m[1]),
+          y: Number(m[2]),
+        }));
+        expect(corners[1].x).toBeCloseTo(r.tip.x, 1);
+        expect(corners[1].y).toBeCloseTo(r.tip.y, 1);
+        // Its back is behind the tip, the way the edge goes, and square to it.
+        const back = { x: (corners[0].x + corners[2].x) / 2, y: (corners[0].y + corners[2].y) / 2 };
+        expect(Math.sign(r.tip.y - back.y)).toBe(r.tip.y > r.from.y ? 1 : -1);
+        const along = { x: r.tip.x - back.x, y: r.tip.y - back.y };
+        const across = { x: corners[2].x - corners[0].x, y: corners[2].y - corners[0].y };
+        const cos =
+          (along.x * across.x + along.y * across.y) /
+          (Math.hypot(along.x, along.y) * Math.hypot(across.x, across.y));
+        expect(Math.abs(cos)).toBeLessThan(0.05);
+        const near = Math.min(
+          ...sample(path).map(p => Math.hypot(p.x - r.label.x, p.y - r.label.y))
+        );
+        expect(near).toBeLessThan(2);
+      }
+    }
+  });
+
+  // Two edges between the same pair, one with mTLS and one without, run side by side.
+  it('put rate labels where they do not cover each other', () => {
+    const g = buildGraph(
+      [flow('a/x', 'a/y'), flow('a/x', 'a/y', 'no-mtls'), flow('a/x', 'a/z')],
+      inside('a')
+    );
+    expect(g.edges.length).toBe(3);
+    const labels = [...layoutGraph(g).edges.values()].map(r => r.label);
+    labels.forEach((p, i) =>
+      labels.slice(i + 1).forEach(q => expect(labelsOverlap(p, q)).toBe(false))
+    );
   });
 });

@@ -24,10 +24,12 @@ describe('traffic queries', () => {
 
   it('aggregate in Prometheus: namespace pairs, or workload pairs', () => {
     expect(ns).toMatch(
-      /^sum by \(source_workload_namespace, destination_workload_namespace, connection_security_policy\)/
+      /^sum by \(source_workload_namespace, destination_workload_namespace, connection_security_policy, reporter\)/
     );
     expect(
-      wl.startsWith(`sum by (${WL}, source_app, destination_app, connection_security_policy)`)
+      wl.startsWith(
+        `sum by (${WL}, source_app, destination_app, connection_security_policy, reporter)`
+      )
     ).toBe(true);
     expect(ns).not.toMatch(/^sum by \([^)]*source_app/);
   });
@@ -70,8 +72,8 @@ describe('history query', () => {
   const cut = wl.indexOf('"dir", "in"');
   const [inSide, outSide] = [wl.slice(0, cut + 11), wl.slice(cut + 11)];
 
-  it('reads In and Out of the node in one query, by policy, tagged with dir', () => {
-    expect(inSide).toMatch(/^label_replace\(sum by \(connection_security_policy\)/);
+  it('reads In and Out of the node in one query, by policy and reporter, tagged with dir', () => {
+    expect(inSide).toMatch(/^label_replace\(sum by \(connection_security_policy, reporter\)/);
     expect(inSide).toContain('"dir", "in"');
     expect(outSide).toContain('"dir", "out"');
     expect(inSide).toContain('destination_workload_namespace="shop", destination_workload="web"');
@@ -132,6 +134,7 @@ describe('flow history query', () => {
   const q = flowHistoryQuery({ namespace: 'shop', workload: 'web' }, { namespace: 'b' });
 
   it('reads one edge, both ends in every selector, tagged as In', () => {
+    expect(q).toMatch(/^label_replace\(sum by \(connection_security_policy, reporter\)/);
     expect(q).toContain(
       'source_workload_namespace="shop", source_workload="web", destination_workload_namespace="b"'
     );

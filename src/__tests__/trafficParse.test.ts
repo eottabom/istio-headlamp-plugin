@@ -27,21 +27,35 @@ const wl = (sns: string, swl: string, dns: string, dwl: string, extra = {}, v = 
 const ns = (sns: string, dns: string, extra = {}, v = 1) =>
   sample({ source_workload_namespace: sns, destination_workload_namespace: dns, ...extra }, v);
 const mtls = { connection_security_policy: 'mutual_tls' };
-const plain = { connection_security_policy: 'unknown' };
+const unreported = { connection_security_policy: 'unknown' };
 
 describe('flowsFromResult', () => {
   it('reads namespace pairs and tells mTLS from the rest', () => {
-    expect(flowsFromResult([ns('a', 'b', mtls, 10), ns('unknown', 'b', plain, 5)])).toEqual([
+    expect(flowsFromResult([ns('a', 'b', mtls, 10), ns('unknown', 'b', unreported, 5)])).toEqual([
       { source: 'a', target: 'b', security: 'mtls', bytesPerSec: 10 },
-      { source: OUTSIDE_IN, target: 'b', security: 'no-mtls', bytesPerSec: 5 },
+      { source: OUTSIDE_IN, target: 'b', security: 'unknown', bytesPerSec: 5 },
     ]);
   });
 
-  it('counts a plaintext (none) and an unknown policy as no mTLS', () => {
+  it('counts only plaintext (none) as no mTLS, and an unreported policy apart', () => {
     const none = { connection_security_policy: 'none' };
-    expect(flowsFromResult([ns('a', 'b', none, 1), ns('c', 'b', plain, 2)])).toEqual([
+    // A source report always says unknown, and some of those flows are mTLS.
+    expect(
+      flowsFromResult([ns('a', 'b', none, 1), ns('c', 'b', unreported, 2), ns('d', 'b', {}, 4)])
+    ).toEqual([
       { source: 'a', target: 'b', security: 'no-mtls', bytesPerSec: 1 },
-      { source: 'c', target: 'b', security: 'no-mtls', bytesPerSec: 2 },
+      { source: 'c', target: 'b', security: 'unknown', bytesPerSec: 2 },
+      { source: 'd', target: 'b', security: 'unknown', bytesPerSec: 4 },
+    ]);
+  });
+
+  it('reads unknown as plaintext only from a destination (ztunnel taking plaintext in)', () => {
+    const from = (reporter: string) => ({ ...unreported, reporter });
+    expect(
+      flowsFromResult([ns('a', 'b', from('destination'), 1), ns('c', 'b', from('source'), 2)])
+    ).toEqual([
+      { source: 'a', target: 'b', security: 'no-mtls', bytesPerSec: 1 },
+      { source: 'c', target: 'b', security: 'unknown', bytesPerSec: 2 },
     ]);
   });
 
@@ -50,11 +64,11 @@ describe('flowsFromResult', () => {
       flowsFromResult([
         wl('a', 'web', 'b', 'db', mtls, 1),
         wl('a', 'web', 'b', 'db', mtls, 2),
-        wl('a', 'web', 'unknown', 'unknown', plain, 3),
+        wl('a', 'web', 'unknown', 'unknown', unreported, 3),
       ])
     ).toEqual([
       { source: 'a/web', target: 'b/db', security: 'mtls', bytesPerSec: 3 },
-      { source: 'a/web', target: OUTSIDE_OUT, security: 'no-mtls', bytesPerSec: 3 },
+      { source: 'a/web', target: OUTSIDE_OUT, security: 'unknown', bytesPerSec: 3 },
     ]);
   });
 
@@ -62,7 +76,7 @@ describe('flowsFromResult', () => {
     expect(
       flowsFromResult([
         ns('a', 'b', mtls, 0),
-        wl('unknown', 'unknown', 'unknown', 'unknown', plain, 1),
+        wl('unknown', 'unknown', 'unknown', 'unknown', unreported, 1),
         { metric: {} },
       ])
     ).toEqual([]);
@@ -96,13 +110,18 @@ describe('formatRate', () => {
 });
 
 describe('historyFromResult', () => {
-  const series = (dir: string, policy: string, values: [number, string][]) => ({
-    metric: { dir, connection_security_policy: policy },
+  const series = (
+    dir: string,
+    policy: string,
+    values: [number, string][],
+    reporter = 'destination'
+  ) => ({
+    metric: { dir, connection_security_policy: policy, reporter },
     values,
   });
   const range = { start: 600, end: 1800, step: 600 };
 
-  it('splits In and Out, mTLS and the rest, every step, in milliseconds', () => {
+  it('splits In and Out by security as the map does, every step, in milliseconds', () => {
     const h = historyFromResult(
       [
         series('in', 'mutual_tls', [
@@ -111,14 +130,15 @@ describe('historyFromResult', () => {
         ]),
         series('in', 'unknown', [[600, '1']]),
         series('in', 'none', [[600, '2']]),
+        series('in', 'unknown', [[600, '6']], 'source'),
         series('out', 'mutual_tls', [[600, '3']]),
       ],
       range
     );
     expect(h.in).toEqual([
-      { t: 600_000, mtls: 4, 'no-mtls': 3 },
-      { t: 1_200_000, mtls: 5, 'no-mtls': 0 },
-      { t: 1_800_000, mtls: null, 'no-mtls': null },
+      { t: 600_000, mtls: 4, 'no-mtls': 3, unknown: 6 },
+      { t: 1_200_000, mtls: 5, 'no-mtls': 0, unknown: 0 },
+      { t: 1_800_000, mtls: null, 'no-mtls': null, unknown: null },
     ]);
     expect(h.out.map(p => p.mtls)).toEqual([3, null, null]);
   });
@@ -135,18 +155,18 @@ describe('historyFromResult', () => {
 
 describe('withNow', () => {
   const points = [
-    { t: 600_000, mtls: 4, 'no-mtls': 0 },
-    { t: 1_200_000, mtls: null, 'no-mtls': null },
+    { t: 600_000, mtls: 4, 'no-mtls': 0, unknown: 0 },
+    { t: 1_200_000, mtls: null, 'no-mtls': null, unknown: null },
   ];
 
   it('ends the history with the map rates at the time they were read', () => {
-    expect(withNow(points, 1_500_000, { mtls: 7, 'no-mtls': 1 })).toEqual([
+    expect(withNow(points, 1_500_000, { mtls: 7, 'no-mtls': 1, unknown: 2 })).toEqual([
       ...points,
-      { t: 1_500_000, mtls: 7, 'no-mtls': 1 },
+      { t: 1_500_000, mtls: 7, 'no-mtls': 1, unknown: 2 },
     ]);
   });
 
   it('adds nothing for rates read before the last step', () => {
-    expect(withNow(points, 1_200_000, { mtls: 7, 'no-mtls': 1 })).toBe(points);
+    expect(withNow(points, 1_200_000, { mtls: 7, 'no-mtls': 1, unknown: 2 })).toBe(points);
   });
 });

@@ -12,18 +12,78 @@ import {
   Handle,
   NodeProps,
   Position,
+  useInternalNode,
+  useNodeId,
   useReactFlow,
   useStore,
+  ViewportPortal,
 } from '@xyflow/react';
 import { memo, ReactNode } from 'react';
 import { EdgeKind, Hidden, MIN_SHARE, TrafficEdge, TrafficNode } from '../lib/trafficGraph';
-import { edgePath, Point } from '../lib/trafficLayout';
+import { ARROW, BOX_TITLE, drawRoute, Route } from '../lib/trafficLayout';
 import { formatRate } from '../lib/trafficParse';
 
 /** Headlamp hands its Map icons to plugins at runtime only. */
-const KubeIcon = (window as any).pluginLib?.ResourceMap?.KubeIcon;
+const MapIcon = (window as any).pluginLib?.ResourceMap?.KubeIcon;
 
-const FADED = 0.3;
+/** A colour of the Map's palette, which gives each group of kinds its own hue. */
+const hue = (h: number, chroma = 0.12) => `oklch(67.85% ${chroma} ${h})`;
+const KIND_COLOR: Record<TrafficNode['kind'] | 'app', string> = {
+  // One family of blues, so the orange of edges without mTLS stands out.
+  namespace: hue(265),
+  workload: hue(225),
+  app: hue(195),
+  // Outside the mesh: a quiet slate, and a dotted border.
+  'outside-in': hue(250, 0.03),
+  'outside-out': hue(250, 0.03),
+  fold: hue(215, 0),
+};
+
+/** A colour of KIND_COLOR, see-through. */
+const tint = (color: string, percent: number) => color.replace(')', ` / ${percent}%)`);
+
+/** An icon on a tinted circle, as the Map draws its own. */
+function TintedIcon(props: { icon: string; color: string; size: string }) {
+  return (
+    <Box
+      sx={{
+        flexShrink: 0,
+        width: props.size,
+        height: props.size,
+        borderRadius: '50%',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        color: props.color,
+        background: tint(props.color, 12),
+      }}
+    >
+      <Icon icon={props.icon} width="60%" height="60%" />
+    </Box>
+  );
+}
+
+/** Kinds the Map has no colour for, and draws as a grey Pod or a grey dashed square. */
+const OWN_ICONS: Record<string, [string, string]> = {
+  Namespace: ['mdi:folder-outline', KIND_COLOR.namespace],
+};
+
+/** The Map's icons, with our own for the kinds it draws grey. */
+const KubeIcon =
+  MapIcon &&
+  ((props: { kind: string; width: string; height: string }) =>
+    OWN_ICONS[props.kind] ? (
+      <TintedIcon
+        icon={OWN_ICONS[props.kind][0]}
+        color={OWN_ICONS[props.kind][1]}
+        size={props.width}
+      />
+    ) : (
+      <MapIcon {...props} />
+    ));
+
+/** Opacity of what is outside the selection: on a dark page 0.3 all but hides it. */
+const fadedOpacity = (theme: Theme) => (theme.palette.mode === 'dark' ? 0.45 : 0.3);
 
 /**
  * From the Map's GraphView.css: React Flow gives group nodes a border and a grey
@@ -48,8 +108,9 @@ export interface NodeData {
 
 export interface EdgeData {
   edge: TrafficEdge;
-  /** The route from the layout. */
-  points?: Point[];
+  route?: Route;
+  /** From edgeStyle. */
+  look: { color: string; dash?: string };
   faded?: boolean;
   /** Rates are shown on the edges of the selected node only. */
   showRate?: boolean;
@@ -57,8 +118,8 @@ export interface EdgeData {
 }
 
 // The Map's KubeObjectNode, with names on up to two lines.
-const Container = styled('div')<{ selected?: boolean; count?: number }>(
-  ({ theme, selected, count = 0 }) => {
+const Container = styled('div')<{ selected?: boolean; count?: number; tone?: string }>(
+  ({ theme, selected, count = 0, tone }) => {
     const card = (offset: string, z: string) => ({
       content: `''`,
       position: 'absolute' as const,
@@ -85,9 +146,18 @@ const Container = styled('div')<{ selected?: boolean; count?: number }>(
       background: theme.palette.background.paper,
       borderRadius: '10px',
       border: '1px solid',
-      borderColor: selected ? theme.palette.action.active : theme.palette.divider,
+      // Tinted by the colour of its kind; darker under the pointer.
+      borderColor: selected
+        ? theme.palette.action.active
+        : tone
+        ? tint(tone, 40)
+        : theme.palette.divider,
       ':hover': {
-        borderColor: selected ? undefined : alpha(theme.palette.action.active, 0.2),
+        borderColor: selected
+          ? undefined
+          : tone
+          ? tint(tone, 80)
+          : alpha(theme.palette.action.active, 0.2),
         boxShadow: '4px 4px 6px rgba(0,0,0,0.06)',
       },
       // A namespace node holding several workloads looks stacked, as in the Map.
@@ -132,10 +202,12 @@ const KIND_TEXT: Record<TrafficNode['kind'], string> = {
   fold: 'Folded',
 };
 
-/** Icons for nodes that are not a Kubernetes object; the others use the Map's icons. */
+/** Icons of our own; a namespace goes through KubeIcon, which takes ours from OWN_ICONS. */
 const OTHER_ICONS: Partial<Record<TrafficNode['kind'], string>> = {
   'outside-in': 'mdi:earth',
   'outside-out': 'mdi:earth',
+  // Our own blue rather than the Map's teal, like the other kinds on this map.
+  workload: 'mdi:cube-outline',
   fold: 'mdi:layers-outline',
 };
 
@@ -155,21 +227,29 @@ export const TrafficNodeView = memo(({ data, selected }: NodeProps) => {
   const { node, objKind, faded } = data as NodeData;
   const kind = node.app ? 'App' : objKind ?? KIND_TEXT[node.kind];
   const icon = node.app ? 'mdi:apps' : OTHER_ICONS[node.kind];
+  const color = KIND_COLOR[node.app ? 'app' : node.kind];
   return (
     <Tooltip title={HINT[node.kind] ?? ''} enterDelay={400} disableInteractive>
-      <Container selected={selected} count={node.count} style={{ opacity: faded ? FADED : 1 }}>
-        <Handle type="target" position={Position.Left} style={{ opacity: 0 }} />
-        <Handle type="source" position={Position.Right} style={{ opacity: 0 }} />
+      <Container
+        selected={selected}
+        count={node.count}
+        tone={color}
+        style={{
+          opacity: faded ? fadedOpacity(theme) : 1,
+          // A light wash of the colour of its kind, laid over the solid background so
+          // edges behind the node stay hidden.
+          backgroundImage: `linear-gradient(${tint(color, 6)}, ${tint(color, 6)})`,
+          // Outside the mesh: dotted, apart from the dashes of edges without mTLS.
+          borderStyle: node.kind.startsWith('outside') ? 'dotted' : undefined,
+        }}
+      >
+        <Handle type="target" position={Position.Top} style={{ opacity: 0 }} />
+        <Handle type="source" position={Position.Bottom} style={{ opacity: 0 }} />
         {!!node.count && <CircleBadge title={BADGE_TEXT(node)}>{node.count}</CircleBadge>}
         {!icon && KubeIcon ? (
           <KubeIcon width="42px" height="42px" kind={kind} />
         ) : (
-          <Icon
-            icon={icon ?? 'mdi:cube-outline'}
-            width="42px"
-            height="42px"
-            color={theme.palette.action.active}
-          />
+          <TintedIcon icon={icon ?? 'mdi:cube-outline'} color={color} size="42px" />
         )}
         <Box sx={{ overflow: 'hidden' }}>
           <Box sx={{ opacity: 0.8, fontSize: 14 }}>{kind}</Box>
@@ -190,21 +270,57 @@ const Frame = styled('div')(({ theme }) => ({
   borderRadius: theme.spacing(1.5),
 }));
 
-const FrameLabel = styled('div')({
+const Title = styled('div')(({ theme }) => ({
   position: 'absolute',
   top: 0,
   left: 0,
-  width: '100%',
+  // Above the edges (zIndex 3 when selected).
+  zIndex: 4,
+  // Clicks reach the box below.
+  pointerEvents: 'none',
   boxSizing: 'border-box',
   display: 'flex',
   alignItems: 'center',
   gap: '4px',
-  padding: '8px 12px',
+  margin: '6px 8px',
+  padding: '2px 4px',
+  borderRadius: theme.spacing(0.75),
+  background: theme.palette.background.paper,
   fontSize: '16px',
   whiteSpace: 'nowrap',
   overflow: 'hidden',
   textOverflow: 'ellipsis',
-});
+}));
+
+/**
+ * The title of a namespace box, drawn above the edges: they reach the nodes of the box
+ * through it, and pass behind it instead of through the words. It lets clicks and the
+ * pointer through, so the full name of a cut title shows from the box below it.
+ */
+function FrameLabel({ title, children }: { title: string; children: ReactNode }) {
+  const node = useInternalNode(useNodeId() ?? '');
+  const width = node?.measured.width;
+  return (
+    <>
+      <Box
+        title={title}
+        sx={{ position: 'absolute', top: 0, left: 0, right: 0, height: BOX_TITLE }}
+      />
+      {node && (
+        <ViewportPortal>
+          <Title
+            style={{
+              transform: `translate(${node.internals.positionAbsolute.x}px, ${node.internals.positionAbsolute.y}px)`,
+              maxWidth: width ? width - 16 : undefined,
+            }}
+          >
+            {children}
+          </Title>
+        </ViewportPortal>
+      )}
+    </>
+  );
+}
 
 export const NamespaceGroup = memo(({ data }: NodeProps) => {
   const { label } = data as { label: string };
@@ -219,51 +335,82 @@ export const NamespaceGroup = memo(({ data }: NodeProps) => {
   );
 });
 
-/** Colour and dash of each edge kind: mTLS keeps the Map's grey. */
+/** The edge kinds, in the order of the filter chips, the legend and the panel's charts. */
+export const EDGE_KINDS: EdgeKind[] = ['mtls', 'no-mtls', 'unknown'];
+
+/** The name of each edge kind, on the map, in its legend and in the side panel. */
+export const EDGE_TEXT: Record<EdgeKind, string> = {
+  mtls: 'mTLS',
+  'no-mtls': 'No mTLS',
+  unknown: 'mTLS not reported',
+};
+
+/**
+ * Colour and dash of each edge kind: mTLS keeps the Map's grey, an unreported policy the
+ * same grey dotted, and only plaintext the warning colour.
+ */
 export function edgeStyle(kind: EdgeKind, theme: Theme): { color: string; dash?: string } {
   if (kind === 'no-mtls') return { color: theme.palette.warning.main, dash: '6 4' };
-  return { color: alpha(theme.palette.action.active, 0.8) };
+  const color = alpha(theme.palette.action.active, 0.8);
+  return kind === 'unknown' ? { color, dash: '1 4' } : { color };
 }
 
 export const TrafficEdgeView = memo((props: EdgeProps) => {
   const theme = useTheme();
-  const { edge, points, faded, showRate } = props.data as EdgeData;
-  const { path, mid } = edgePath(
-    { x: props.sourceX, y: props.sourceY },
-    { x: props.targetX, y: props.targetY },
-    points
+  const { edge, route, look, faded, showRate } = props.data as EdgeData;
+  // Without a layout, straight down from the bottom of its source to the top of its target.
+  const { path, head, spots } = drawRoute(
+    route ?? {
+      from: { x: props.sourceX, y: props.sourceY },
+      tip: { x: props.targetX, y: props.targetY },
+      via: [],
+      arrow: ARROW,
+      ends: [0, 0],
+      label: { x: props.sourceX, y: props.sourceY },
+    }
   );
-  const { color, dash } = edgeStyle(edge.kind, theme);
+  const label = route?.label ?? spots[0];
+  const { color, dash } = look;
   return (
     <>
       <BaseEdge
         id={props.id}
         path={path}
-        markerEnd={props.markerEnd}
         style={{
           stroke: color,
-          strokeWidth: edge.kind === 'mtls' ? 1.5 : 2,
+          strokeWidth: edge.kind === 'no-mtls' ? 2 : 1.5,
           strokeDasharray: dash,
           strokeLinecap: 'round',
-          opacity: faded ? FADED : 1,
+          opacity: faded ? fadedOpacity(theme) : 1,
         }}
+      />
+      <path
+        d={head}
+        fill={color}
+        stroke={color}
+        strokeWidth={1}
+        strokeLinejoin="round"
+        opacity={faded ? fadedOpacity(theme) : 1}
       />
       {showRate && (
         <EdgeLabelRenderer>
           <Box
             sx={{
               position: 'absolute',
-              transform: `translate(-50%, -50%) translate(${mid.x}px, ${mid.y}px)`,
+              transform: `translate(-50%, -50%) translate(${label.x}px, ${label.y}px)`,
               pointerEvents: 'none',
+              // Above the edges of the selection (zIndex 3), or they show through it, and
+              // above namespace titles (zIndex 4).
+              zIndex: 5,
               px: 0.75,
               py: 0.25,
               borderRadius: 1,
               fontSize: 12,
               whiteSpace: 'nowrap',
               bgcolor: 'background.paper',
-              color: edge.kind === 'mtls' ? 'text.primary' : color,
+              color: edge.kind === 'no-mtls' ? color : 'text.primary',
               border: '1px solid',
-              borderColor: edge.kind === 'mtls' ? 'divider' : color,
+              borderColor: edge.kind === 'no-mtls' ? color : 'divider',
             }}
           >
             {formatRate(edge.rate)}
@@ -360,16 +507,16 @@ export function HiddenFlows({ hidden }: { hidden: Hidden }) {
 
 export function Legend() {
   const theme = useTheme();
-  const items: [EdgeKind, string][] = [
-    ['mtls', 'mTLS'],
-    ['no-mtls', 'No mTLS'],
-  ];
   return (
-    <Box sx={PANEL_SX}>
-      {items.map(([kind, text]) => {
+    // On a narrow screen the entries wrap to the next row, each kept on one line.
+    <Box sx={{ ...PANEL_SX, flexWrap: 'wrap', rowGap: 0.5 }}>
+      {EDGE_KINDS.map(kind => {
         const { color, dash } = edgeStyle(kind, theme);
         return (
-          <Box key={kind} sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+          <Box
+            key={kind}
+            sx={{ display: 'flex', alignItems: 'center', gap: 0.75, whiteSpace: 'nowrap' }}
+          >
             <svg width="28" height="8" aria-hidden="true">
               <line
                 x1="2"
@@ -379,9 +526,10 @@ export function Legend() {
                 stroke={color}
                 strokeWidth={2}
                 strokeDasharray={dash}
+                strokeLinecap="round"
               />
             </svg>
-            {text}
+            {EDGE_TEXT[kind]}
           </Box>
         );
       })}

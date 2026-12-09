@@ -77,21 +77,31 @@ case "${1:-}" in
   serve) serve ;;
   e2e)
     shift
-    # The extra samples label a namespace of their own; never relabel one by
-    # that name that something else created. One read: empty means not found,
-    # and any other failure stops here rather than counting as absent.
-    dual=e2e-dual-dataplane
-    found="$(kubectl --context "kind-${CLUSTER}" get namespace "$dual" --ignore-not-found \
-      -o jsonpath='{.metadata.name}/{.metadata.labels.app\.kubernetes\.io/managed-by}')" || {
-      echo "could not read namespace $dual; not applying the e2e samples" >&2
+    # The extra samples label namespaces of their own; never relabel one by
+    # such a name that something else created. One read each: empty means not
+    # found, and any other failure stops here rather than counting as absent.
+    for own in e2e-dual-dataplane e2e-injector-open e2e-injector-closed; do
+      found="$(kubectl --context "kind-${CLUSTER}" get namespace "$own" --ignore-not-found \
+        -o jsonpath='{.metadata.name}/{.metadata.labels.app\.kubernetes\.io/managed-by}')" || {
+        echo "could not read namespace $own; not applying the e2e samples" >&2
+        exit 1
+      }
+      if [ -n "$found" ] && [ "$found" != "$own/istio-headlamp-plugin-e2e" ]; then
+        echo "namespace $own exists and is not managed by the e2e suite; not relabelling it" >&2
+        exit 1
+      fi
+    done
+    # The extra samples' stopped istiod takes the installed istiod's image,
+    # so it adds no version of its own.
+    image="$(kubectl --context "kind-${CLUSTER}" -n istio-system get deployment istiod \
+      -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    [ -n "$image" ] || {
+      echo "could not read the istiod image in istio-system; not applying the e2e samples" >&2
       exit 1
     }
-    if [ -n "$found" ] && [ "$found" != "$dual/istio-headlamp-plugin-e2e" ]; then
-      echo "namespace $dual exists and is not managed by the e2e suite; not relabelling it" >&2
-      exit 1
-    fi
-    kubectl --context "kind-${CLUSTER}" apply \
-      -f dev/sample-istio-config.yaml -f dev/sample-istio-config-extra.yaml >/dev/null
+    kubectl --context "kind-${CLUSTER}" apply -f dev/sample-istio-config.yaml >/dev/null
+    sed "s|image: ISTIOD_IMAGE|image: ${image}|" dev/sample-istio-config-extra.yaml |
+      kubectl --context "kind-${CLUSTER}" apply -f - >/dev/null
     # The Traffic Map tests need Prometheus and traffic, which clusters built before
     # they joined kind-istio-ambient.sh lack. Applied now, waited for after the build.
     ./dev/traffic-addons.sh apply

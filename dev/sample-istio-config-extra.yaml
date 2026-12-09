@@ -421,3 +421,89 @@ spec:
   rules:
     - from: [{source: {namespaces: [shop]}}]
       when: [{key: source.trustDomain, values: ["*.example.com"]}]
+---
+# An istiod that is meant to run but cannot be scheduled, behind the sidecar
+# injectors of two namespaces of the e2e suite's own: the page names the
+# Pod's reason and, beside an injector whose istiod is available, what to
+# change. No Pod is ever created in them, so neither webhook is called, and
+# the image is never pulled. dev.sh e2e puts in the running istiod's own,
+# since an istiod meant to run counts among those whose version decides
+# what proxies are sent; applied without it, the image has no tag.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: istiod-e2e-stopped, namespace: istio-system}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: istiod, istio.io/rev: e2e-stopped}}
+  template:
+    metadata: {labels: {app: istiod, istio.io/rev: e2e-stopped}}
+    spec:
+      nodeSelector: {istio-headlamp-plugin-e2e/no-such-node: "true"}
+      containers: [{name: discovery, image: ISTIOD_IMAGE}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: istiod-e2e-stopped, namespace: istio-system}
+spec:
+  selector: {app: istiod, istio.io/rev: e2e-stopped}
+  ports: [{name: https-webhook, port: 443, targetPort: 15017}]
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-injector-open
+  labels:
+    app.kubernetes.io/managed-by: istio-headlamp-plugin-e2e
+    istio.io/rev: e2e-stopped
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-injector-closed
+  labels:
+    app.kubernetes.io/managed-by: istio-headlamp-plugin-e2e
+    istio.io/rev: e2e-stopped
+---
+# Called for team=payments: left without a sidecar in one namespace...
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata: {name: e2e-stopped-open}
+webhooks:
+  - name: rev.namespace.sidecar-injector.istio.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Ignore
+    clientConfig: {service: {name: istiod-e2e-stopped, namespace: istio-system, path: /inject}}
+    namespaceSelector:
+      matchLabels: {istio.io/rev: e2e-stopped, kubernetes.io/metadata.name: e2e-injector-open}
+    objectSelector: {matchLabels: {team: payments}}
+    rules: [{operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods]}]
+---
+# ...and rejected in the other.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata: {name: e2e-stopped-closed}
+webhooks:
+  - name: rev.namespace.sidecar-injector.istio.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    clientConfig: {service: {name: istiod-e2e-stopped, namespace: istio-system, path: /inject}}
+    namespaceSelector:
+      matchLabels: {istio.io/rev: e2e-stopped, kubernetes.io/metadata.name: e2e-injector-closed}
+    objectSelector: {matchLabels: {team: payments}}
+    rules: [{operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods]}]
+---
+# The injector beside them, served by the running istiod, for team=web.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata: {name: e2e-injector-web}
+webhooks:
+  - name: rev.namespace.sidecar-injector.istio.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Ignore
+    clientConfig: {service: {name: istiod, namespace: istio-system, path: /inject}}
+    namespaceSelector: {matchLabels: {istio.io/rev: e2e-stopped}}
+    objectSelector: {matchLabels: {team: web}}
+    rules: [{operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods]}]

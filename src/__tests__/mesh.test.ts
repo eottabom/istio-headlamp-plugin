@@ -480,6 +480,8 @@ describe('namespaceMeshState with the injector webhooks', () => {
       injectorEffect:
         'new pods its objectSelector picks (team=payments) and no other sidecar injector is called for, if any, start without a sidecar, as its webhook ignores the failure (failurePolicy: Ignore)',
       injectorStoppedWebhooks: 1,
+      // The remedy widens the working one's objectSelector instead of relabelling.
+      injectorBeside: { configurations: ['istio-sidecar-injector-1-30'], webhooks: 1 },
     });
     // The chart's selector, or the same one, stands in for it.
     for (const objectSelector of [undefined, { matchLabels: { team: 'payments' } }]) {
@@ -493,6 +495,40 @@ describe('namespaceMeshState with the injector webhooks', () => {
     };
     expect(namespaceMeshState(ns, unread)).toMatchObject({ injectorUnchecked: true });
     expect(namespaceMeshState(ns, unread).injectorStopped).toBeUndefined();
+    // Only an injector known to work is named: one with no istiod to check
+    // (a URL webhook) may be down as well, and alone it leaves the relabel.
+    const urlWebhook = {
+      ...web.injectors[1],
+      configuration: 'remote-injector',
+      service: undefined,
+      serving: 'unknown' as const,
+    };
+    expect(
+      namespaceMeshState(ns, { ...web, injectors: [...web.injectors, urlWebhook] }).injectorBeside
+    ).toEqual({ configurations: ['istio-sidecar-injector-1-30'], webhooks: 1 });
+    const onlyUnknown = namespaceMeshState(ns, {
+      ...web,
+      injectors: [web.injectors[0], urlWebhook],
+    });
+    expect(onlyUnknown.injectorStopped).toEqual(['istio-system/istiod-1-29']);
+    expect(onlyUnknown.injectorBeside).toBeUndefined();
+    // One that fails closed rejects its pods whatever the other is called
+    // for, so once the other is widened its webhook has to go.
+    const closed: InjectorState = {
+      ...web,
+      injectors: [{ ...web.injectors[0], failurePolicy: 'Fail' }, web.injectors[1]],
+    };
+    expect(namespaceMeshState(ns, closed)).toMatchObject({
+      injectorStopped: ['istio-system/istiod-1-29'],
+      injectorEffect: 'new pods matching its object selector (team=payments) are rejected',
+      injectorBeside: { configurations: ['istio-sidecar-injector-1-30'], webhooks: 1 },
+      injectorRejecting: { configurations: [web.injectors[0].configuration], webhooks: 1 },
+    });
+    // Alone, it leaves the relabel.
+    const closedAlone = namespaceMeshState(ns, { ...closed, injectors: [closed.injectors[0]] });
+    expect(closedAlone.injectorStopped).toEqual(['istio-system/istiod-1-29']);
+    expect(closedAlone.injectorBeside).toBeUndefined();
+    expect(closedAlone.injectorRejecting).toBeUndefined();
   });
 
   it('does not promise a sidecar on restart in a dual-labelled namespace that fails open', () => {

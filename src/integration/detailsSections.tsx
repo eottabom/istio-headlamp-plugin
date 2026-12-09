@@ -13,7 +13,7 @@ import {
   stoppedHow,
   stoppedIstiodGroups,
   stoppedIstiodsParts,
-  stoppedRemedy,
+  stoppedRemedyParts,
   stoppedUpdatesClause,
 } from '../lib/injectionParse';
 import { waypointClassOf } from '../lib/l7decision';
@@ -359,7 +359,7 @@ export function PodIstioSection({ resource }: { resource: KubeObject }) {
   }).query;
   // The Pod's own cluster: several clusters can have a namespace of that name.
   const ns = namespaceOf(resource, namespaces);
-  const injectors = useSidecarInjectors(resource.cluster);
+  const injectors = useSidecarInjectors(resource.cluster, { podReasons: true });
 
   const state = podMeshState(resource, ns as any, injectors);
   const waypoint = resolveWaypoint(resource, ns as any);
@@ -498,7 +498,7 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const paState = paList.state;
   const rootPaState = rootPaList.state;
 
-  const injectors = useSidecarInjectors(resource.cluster);
+  const injectors = useSidecarInjectors(resource.cluster, { podReasons: true });
 
   const state = namespaceMeshState(resource, injectors);
   // The stopped istiods by how they are down, and what that means, for the warning.
@@ -506,6 +506,12 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const down = stoppedHow(state.injectorStopped ?? [], state.injectorUnavailable);
   const stoppedParts = stoppedIstiodsParts(
     stoppedIstiodGroups(state.injectorStopped ?? [], state.injectorUnavailable)
+  );
+  const remedy = stoppedRemedyParts(
+    down,
+    stoppedCount,
+    state.injectorBeside,
+    state.injectorRejecting
   );
   const waypoint = resolveWaypoint(resource, resource);
 
@@ -551,7 +557,9 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
             </span>
           ))}
           , so {state.injectorEffect}, and {stoppedUpdatesClause(down, stoppedCount)}.{' '}
-          {stoppedRemedy(down, stoppedCount)}
+          {remedy.map((part, i) =>
+            part.names ? <Mono key={i}>{part.text}</Mono> : <span key={i}>{part.text}</span>
+          )}
         </Alert>
       )}
       {state.mode === 'out-of-mesh' &&

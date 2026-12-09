@@ -145,7 +145,8 @@ export const istiodService = (revision: string, cluster?: string) => ({
  * scaling to zero (`status.replicas`). `available` sets its `Available`
  * condition, with `reason` (the controller's own by default), and its
  * `readyReplicas`; absent, it reports neither, as before its status is
- * written.
+ * written. `replicaFailure` adds a `ReplicaFailure` condition with that
+ * reason, as when a quota refuses its Pods.
  */
 export const istiodDeployment = (
   revision: string,
@@ -155,13 +156,21 @@ export const istiodDeployment = (
     cluster,
     available,
     reason = available ? 'MinimumReplicasAvailable' : 'MinimumReplicasUnavailable',
-  }: { podsLeft?: number; cluster?: string; available?: boolean; reason?: string } = {}
+    replicaFailure,
+  }: {
+    podsLeft?: number;
+    cluster?: string;
+    available?: boolean;
+    reason?: string;
+    replicaFailure?: string;
+  } = {}
 ) => ({
   cluster,
   metadata: { name: `istiod-${revision}`, namespace: 'istio-system' },
   jsonData: {
     spec: {
       replicas,
+      selector: { matchLabels: { app: 'istiod', 'istio.io/rev': revision } },
       template: {
         metadata: { labels: { app: 'istiod', 'istio.io/rev': revision, istio: 'istiod' } },
       },
@@ -175,6 +184,9 @@ export const istiodDeployment = (
             conditions: [
               { type: 'Progressing', status: 'True', reason: 'NewReplicaSetAvailable' },
               { type: 'Available', status: available ? 'True' : 'False', reason },
+              ...(replicaFailure
+                ? [{ type: 'ReplicaFailure', status: 'True', reason: replicaFailure }]
+                : []),
             ],
           }),
     },
@@ -204,6 +216,109 @@ export const istiodSlice = (
       protocol: 'TCP',
     })),
     endpoints: ready.map((r, i) => ({ addresses: [`10.0.0.${i + 1}`], conditions: { ready: r } })),
+  },
+});
+
+/**
+ * A Pod of `istiod-<rev>` that is not ready. `waiting` is its container's
+ * waiting reason, `exited` the reason it last exited with (`exitCode` 1),
+ * `initWaiting` an init container's waiting reason, `initDone` an init
+ * container that exited 0 and reports not ready, `restarted` the reason it
+ * last exited with before running again; with none, the container runs
+ * and fails its readiness probe. `unscheduled` leaves it Pending
+ * with no container started. It belongs to the Deployment through the
+ * ReplicaSet `istiod-<rev>-5f7c9`; `owner` sets another controller, or
+ * none with `null`.
+ */
+export const istiodPod = (
+  revision: string,
+  {
+    name = `istiod-${revision}-5f7c9-abcde`,
+    waiting,
+    exited,
+    initWaiting,
+    initDone,
+    restarted,
+    unscheduled,
+    phase = unscheduled ? 'Pending' : 'Running',
+    terminating,
+    cluster,
+    owner = { kind: 'ReplicaSet', name: `istiod-${revision}-5f7c9` },
+  }: {
+    name?: string;
+    waiting?: string;
+    exited?: string;
+    initWaiting?: string;
+    initDone?: boolean;
+    restarted?: string;
+    unscheduled?: boolean;
+    phase?: string;
+    terminating?: boolean;
+    cluster?: string;
+    owner?: { kind: string; name: string } | null;
+  } = {}
+) => ({
+  cluster,
+  metadata: {
+    name,
+    namespace: 'istio-system',
+    labels: {
+      app: 'istiod',
+      'istio.io/rev': revision,
+      istio: 'istiod',
+      'pod-template-hash': '5f7c9',
+    },
+  },
+  jsonData: {
+    metadata: {
+      ...(owner ? { ownerReferences: [{ ...owner, controller: true }] } : {}),
+      ...(terminating ? { deletionTimestamp: '2026-12-09T00:00:00Z' } : {}),
+    },
+    status: {
+      phase,
+      conditions: [
+        unscheduled
+          ? { type: 'PodScheduled', status: 'False', reason: 'Unschedulable' }
+          : { type: 'PodScheduled', status: 'True' },
+        { type: 'Ready', status: 'False', reason: 'ContainersNotReady' },
+      ],
+      ...(initWaiting || initDone
+        ? {
+            initContainerStatuses: [
+              {
+                name: 'init',
+                ready: false,
+                state: initWaiting
+                  ? { waiting: { reason: initWaiting } }
+                  : { terminated: { reason: 'Completed', exitCode: 0 } },
+              },
+            ],
+          }
+        : {}),
+      ...(unscheduled
+        ? {}
+        : {
+            containerStatuses: [
+              {
+                name: 'discovery',
+                ready: false,
+                ...(restarted
+                  ? {
+                      restartCount: 3,
+                      lastState: { terminated: { reason: restarted, exitCode: 1 } },
+                    }
+                  : {}),
+                state: initWaiting
+                  ? { waiting: { reason: 'PodInitializing' } }
+                  : waiting
+                  ? { waiting: { reason: waiting } }
+                  : exited
+                  ? { terminated: { reason: exited, exitCode: 1 } }
+                  : { running: { startedAt: '2026-12-09T00:00:00Z' } },
+              },
+            ],
+          }),
+    },
   },
 });
 

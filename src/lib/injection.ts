@@ -9,6 +9,9 @@ import {
   InjectorState,
   injectorsWithBackends,
   namespaceInjectors,
+  UnavailableIstiod,
+  unavailableIstiodPods,
+  withIstiodPodReasons,
 } from './injectionParse';
 import { ISTIO_SYSTEM_NAMESPACE, NO_OBJECT } from './labels';
 import { hiddenScopes, ListCoverage } from './readScope';
@@ -32,12 +35,19 @@ class MutatingWebhookConfiguration extends KubeObject<any> {
  * their namespaces, tell whether a running istiod is behind each one
  * (`injectorsWithBackends`). Each injector is judged from its own cluster
  * and namespace: until those lists answer there, or where they failed, the
- * verdict is the selectors' alone.
+ * verdict is the selectors' alone. Where an istiod runs but is not
+ * available, the Pods in its namespace say why (`withIstiodPodReasons`);
+ * they are listed only then.
  *
  * With `cluster`, only that cluster's webhooks and backends, so a failure
- * elsewhere cannot leave its namespaces unverified.
+ * elsewhere cannot leave its namespaces unverified. With `podReasons`, for
+ * a page that shows why an istiod is down, its Pods are read for that;
+ * without, as in every row of a table, the Deployment's reason stands.
  */
-export function useSidecarInjectors(cluster?: string): InjectorState {
+export function useSidecarInjectors(
+  cluster?: string,
+  { podReasons = false }: { podReasons?: boolean } = {}
+): InjectorState {
   const { query } = useCoveredList(MutatingWebhookConfiguration, { cluster });
   const { items, error, errors } = query;
   // While Headlamp probes the API the list is null with no error yet.
@@ -75,15 +85,54 @@ export function useSidecarInjectors(cluster?: string): InjectorState {
     useCoveredList(K8s.ResourceClasses.EndpointSlice, backendQuery),
     hiddenKey
   );
+  const judged = useMemo(
+    () => injectorsWithBackends(injectors, services, deployments, endpointSlices),
+    [injectors, services, deployments, endpointSlices]
+  );
+  // Only an istiod that runs with no ready Pod needs its Pods read, and
+  // only those its Deployment's selector can pick; the list asks for
+  // nothing otherwise.
+  const podScope = podReasons
+    ? unavailableIstiodPods(judged, deployments)
+    : { namespaces: [] as string[], labelSelector: undefined };
+  const podNamespacesKey = podScope.namespaces.join(',');
+  const podNamespaces = useMemo(
+    () => (podNamespacesKey ? podNamespacesKey.split(',') : []),
+    [podNamespacesKey]
+  );
+  const podQuery =
+    podNamespaces.length === 0
+      ? { namespace: ISTIO_SYSTEM_NAMESPACE, fieldSelector: NO_OBJECT, cluster }
+      : {
+          namespace: podNamespaces.length === 1 ? podNamespaces[0] : podNamespaces,
+          ...(podScope.labelSelector ? { labelSelector: podScope.labelSelector } : {}),
+          cluster,
+        };
+  const podHiddenKey = JSON.stringify(
+    hiddenScopes(podNamespaces, cluster ? [cluster] : clusters, limitFor)
+  );
+  const pods = useBackendList(useCoveredList(K8s.ResourceClasses.Pod, podQuery), podHiddenKey);
+  // Keyed by value: every event of a Pod in that namespace rebuilds the list,
+  // and the state should change only when a reason does.
+  const reasonsKey = podReasons
+    ? JSON.stringify(
+        withIstiodPodReasons(judged, deployments, pods).map(
+          injector => injector.unavailableIstiods ?? null
+        )
+      )
+    : '';
   return useMemo(() => {
     const failed = failedClusters([error, ...(errors ?? [])]);
+    const reasons = (reasonsKey ? JSON.parse(reasonsKey) : []) as (UnavailableIstiod[] | null)[];
     return {
       loading,
-      injectors: injectorsWithBackends(injectors, services, deployments, endpointSlices),
+      injectors: judged.map((injector, i) =>
+        reasons[i] ? { ...injector, unavailableIstiods: reasons[i]! } : injector
+      ),
       unreadableClusters: failed.clusters,
       unreadable: failed.unattributed,
     };
-  }, [loading, injectors, error, errors, services, deployments, endpointSlices]);
+  }, [loading, judged, error, errors, reasonsKey]);
 }
 
 /** `backendListOf`, kept while its inputs stay the same by value. */

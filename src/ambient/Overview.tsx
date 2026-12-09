@@ -56,7 +56,7 @@ export function MeshOverview() {
     scoped: nsList.limited,
     missing: nsList.missingNamespaces,
   };
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(undefined, { podReasons: true });
 
   const enrolment = useMemo(() => {
     const rows = (namespaces ?? []).map(ns => ({

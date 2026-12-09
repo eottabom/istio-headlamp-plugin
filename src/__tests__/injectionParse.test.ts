@@ -9,6 +9,7 @@ import {
   InjectorState,
   injectorsUnconfirmed,
   injectorsWithBackends,
+  istiodPodReasons,
   namespaceInjectors,
   podInjection,
   rejectedPods,
@@ -19,7 +20,9 @@ import {
   stoppedIstiodGroups,
   stoppedIstiodsNoun,
   stoppedIstiodsText,
-  stoppedRemedy,
+  stoppedRemedyParts,
+  unavailableIstiodPods,
+  withIstiodPodReasons,
 } from '../lib/injectionParse';
 import {
   answered,
@@ -27,6 +30,7 @@ import {
   expr,
   ISTIOD_PORTS,
   istiodDeployment,
+  istiodPod,
   istiodService,
   istiodSlice,
   revisionWebhooks,
@@ -485,6 +489,8 @@ describe('injectorsWithBackends', () => {
     const service = istiodService('1-29');
     service.jsonData.spec.ports = ISTIOD_PORTS.filter(p => p.port !== 443);
     expect(serving([service], [istiodDeployment('1-29', 0)]).serving).toBe('unknown');
+    // Not even an available istiod answers a port its Service lacks.
+    expect(serving([service], [istiodDeployment('1-29', 2)]).serving).toBe('unknown');
   });
 
   it('reads only the EndpointSlices of the webhook’s Service', () => {
@@ -898,16 +904,279 @@ describe('backendListOf', () => {
   });
 });
 
-describe('stoppedRemedy', () => {
+describe('stoppedRemedyParts', () => {
+  const remedy = (...args: Parameters<typeof stoppedRemedyParts>) =>
+    stoppedRemedyParts(...args)
+      .map(part => part.text)
+      .join('');
+
   it('says what to do by how they are down and how many', () => {
-    expect(stoppedRemedy('scaled-to-zero', 1)).toBe(
+    expect(remedy('scaled-to-zero', 1)).toBe(
       'Scale it up, or relabel the namespace for a revision whose istiod is available.'
     );
-    expect(stoppedRemedy('unavailable', 2)).toBe(
+    expect(remedy('unavailable', 2)).toBe(
       "Check their Deployments' events and pods to see why no pod is ready, or relabel the namespace for a revision whose istiod is available."
     );
-    expect(stoppedRemedy('unavailable', 1)).toMatch(/^Check its Deployment's events and pods/);
-    expect(stoppedRemedy('mixed', 2)).toMatch(/^Scale up or repair them, or relabel/);
+    expect(remedy('unavailable', 1)).toMatch(/^Check its Deployment's events and pods/);
+    expect(remedy('mixed', 2)).toMatch(/^Scale up or repair them, or relabel/);
+    expect(stoppedRemedyParts('scaled-to-zero', 1).some(part => part.names)).toBe(false);
+  });
+
+  // The namespace already selects an injector that works, so relabelling
+  // it would not help the pods that one is not called for.
+  it('says to widen the objectSelector of the injectors beside them, by count', () => {
+    expect(
+      remedy('scaled-to-zero', 1, { configurations: ['istio-sidecar-injector-1-30'], webhooks: 1 })
+    ).toBe(
+      "Scale it up, or widen the other injector's objectSelector (in istio-sidecar-injector-1-30) to those pods."
+    );
+    expect(remedy('unavailable', 1, { configurations: ['a', 'b'], webhooks: 2 })).toBe(
+      "Check its Deployment's events and pods to see why no pod is ready, or widen another injector's objectSelector (in a or b) to those pods."
+    );
+    expect(remedy('mixed', 2, { configurations: ['a', 'b', 'c'], webhooks: 3 })).toMatch(
+      /^Scale up or repair them, or widen another injector's objectSelector \(in a, b, or c\)/
+    );
+    // Two webhooks of one configuration are still two injectors.
+    expect(remedy('scaled-to-zero', 1, { configurations: ['a'], webhooks: 2 })).toMatch(
+      /widen another injector's objectSelector \(in a\)/
+    );
+    expect(stoppedRemedyParts('scaled-to-zero', 1, { configurations: ['a'], webhooks: 1 })).toEqual(
+      [
+        { text: "Scale it up, or widen the other injector's objectSelector (in " },
+        { text: 'a', names: true },
+        { text: ') to those pods.' },
+      ]
+    );
+  });
+
+  // A webhook that fails closed rejects its pods whatever the others do:
+  // measured on kind, a pod it is called for is refused until it goes, and
+  // then starts without a sidecar unless another injector is called for it.
+  // Widened first: removed first, the pods a controller keeps retrying
+  // would start without a sidecar in between.
+  it('says to widen, then remove the webhooks that reject pods, by count', () => {
+    const web = { configurations: ['istio-sidecar-injector-1-30'], webhooks: 1 };
+    expect(
+      stoppedRemedyParts('unavailable', 1, web, { configurations: ['payments'], webhooks: 1 })
+    ).toEqual([
+      {
+        text: "Check its Deployment's events and pods to see why no pod is ready, or widen the other injector's objectSelector (in ",
+      },
+      { text: 'istio-sidecar-injector-1-30', names: true },
+      { text: ") to those pods, then remove the stopped injector's webhook (in " },
+      { text: 'payments', names: true },
+      { text: ').' },
+    ]);
+    expect(
+      remedy('scaled-to-zero', 2, web, { configurations: ['a', 'b', 'c'], webhooks: 3 })
+    ).toMatch(/then remove the stopped injectors' webhooks \(in a, b, and c\)\.$/);
+    // Without one beside them, relabelling still takes the namespace from them.
+    expect(remedy('scaled-to-zero', 1, undefined, { configurations: ['a'], webhooks: 1 })).toBe(
+      'Scale it up, or relabel the namespace for a revision whose istiod is available.'
+    );
+  });
+});
+
+describe('istiodPodReasons', () => {
+  const selector = { matchLabels: { app: 'istiod', 'istio.io/rev': '1-29' } };
+  const reasons = (pods: any[]) => istiodPodReasons(pods, 'istiod-1-29', selector);
+
+  it('names the waiting reason of a container that is not ready', () => {
+    for (const waiting of ['CrashLoopBackOff', 'ImagePullBackOff', 'CreateContainerConfigError']) {
+      expect(reasons([istiodPod('1-29', { waiting })])).toEqual([waiting]);
+    }
+  });
+
+  // Measured on Kubernetes 1.37.0: a container that keeps exiting stays
+  // terminated for its first back-offs, then waits, and runs for a moment
+  // in between.
+  it('names why a container that is not ready exited, or last exited', () => {
+    for (const exited of ['Error', 'OOMKilled']) {
+      expect(reasons([istiodPod('1-29', { exited })])).toEqual([exited]);
+      // Running again, it may have exited long ago: said as history.
+      expect(reasons([istiodPod('1-29', { restarted: exited })])).toEqual([
+        `${exited} (last exit)`,
+      ]);
+    }
+  });
+
+  it('names an init container that waits, as Init:<reason>, before the container behind it', () => {
+    expect(reasons([istiodPod('1-29', { initWaiting: 'CrashLoopBackOff' })])).toEqual([
+      'Init:CrashLoopBackOff',
+    ]);
+  });
+
+  it('skips an init container that exited 0', () => {
+    expect(reasons([istiodPod('1-29', { initDone: true })])).toEqual([]);
+    expect(reasons([istiodPod('1-29', { initDone: true, exited: 'Error' })])).toEqual(['Error']);
+  });
+
+  it('names why a Pod is not scheduled', () => {
+    expect(reasons([istiodPod('1-29', { unscheduled: true })])).toEqual(['Unschedulable']);
+  });
+
+  it('says nothing for a container that runs, has not restarted and is not ready', () => {
+    expect(reasons([istiodPod('1-29')])).toEqual([]);
+  });
+
+  // During a rollout the old Pods crash while the new ones cannot pull.
+  it("names each reason of the Deployment's own live Pods once, by Pod name", () => {
+    const pods = [
+      istiodPod('1-29', { name: 'istiod-1-29-b', waiting: 'ErrImagePull' }),
+      istiodPod('1-29', { name: 'istiod-1-29-c', waiting: 'CrashLoopBackOff' }),
+      istiodPod('1-29', { name: 'istiod-1-29-a', waiting: 'CrashLoopBackOff' }),
+      istiodPod('1-29', { name: 'istiod-1-29-d' }),
+      istiodPod('1-29', { name: 'istiod-1-29-0', waiting: 'OOMKilled', terminating: true }),
+      istiodPod('1-29', { name: 'istiod-1-29-1', waiting: 'OOMKilled', phase: 'Failed' }),
+      istiodPod('1-30', { name: 'istiod-1-30-0', waiting: 'ImagePullBackOff' }),
+    ];
+    expect(reasons(pods)).toEqual(['CrashLoopBackOff', 'ErrImagePull']);
+  });
+
+  // A Job's Pod with istiod's labels is not istiod's.
+  it("counts only the Pods whose ReplicaSet is the Deployment's", () => {
+    const pull = { waiting: 'ImagePullBackOff' };
+    expect(reasons([istiodPod('1-29', { ...pull, owner: { kind: 'Job', name: 'x' } })])).toEqual(
+      []
+    );
+    expect(reasons([istiodPod('1-29', { ...pull, owner: null })])).toEqual([]);
+    expect(
+      reasons([istiodPod('1-29', { ...pull, owner: { kind: 'ReplicaSet', name: 'other-5f7c9' } })])
+    ).toEqual([]);
+  });
+
+  it('says nothing without a selector', () => {
+    expect(
+      istiodPodReasons(
+        [istiodPod('1-29', { waiting: 'CrashLoopBackOff' })],
+        'istiod-1-29',
+        undefined
+      )
+    ).toEqual([]);
+  });
+});
+
+describe('withIstiodPodReasons', () => {
+  const injectors = namespaceInjectors([
+    { jsonData: revisionWebhooks('1-29') },
+    { jsonData: revisionWebhooks('1-28') },
+  ]);
+  const deployments = [
+    istiodDeployment('1-29', 1, { available: false }),
+    istiodDeployment('1-28', 0),
+  ];
+  const judged = withBackends(
+    injectors,
+    [istiodService('1-29'), istiodService('1-28')],
+    deployments,
+    [istiodSlice('1-29', [false]), istiodSlice('1-28')]
+  );
+  const reasons = (pods: Parameters<typeof withIstiodPodReasons>[2], deps = deployments) =>
+    withIstiodPodReasons(judged, answered(deps), pods).map(injector => injector.unavailableIstiods);
+  const crashing = [istiodPod('1-29', { waiting: 'CrashLoopBackOff' })];
+
+  it('lists Pods only where an istiod runs but is not available, by its selector', () => {
+    expect(unavailableIstiodPods(judged, answered(deployments))).toEqual({
+      namespaces: ['istio-system'],
+      labelSelector: 'app=istiod,istio.io/rev=1-29',
+    });
+    expect(unavailableIstiodPods(withStoppedRevision.injectors, answered([]))).toEqual({
+      namespaces: [],
+    });
+  });
+
+  it('narrows the Pods to the labels every such istiod shares', () => {
+    const two = withBackends(
+      namespaceInjectors([
+        { jsonData: revisionWebhooks('1-29') },
+        { jsonData: revisionWebhooks('1-30') },
+      ]),
+      [istiodService('1-29'), istiodService('1-30')],
+      [
+        istiodDeployment('1-29', 1, { available: false }),
+        istiodDeployment('1-30', 1, { available: false }),
+      ]
+    );
+    const deps = [
+      istiodDeployment('1-29', 1, { available: false }),
+      istiodDeployment('1-30', 1, { available: false }),
+    ];
+    expect(unavailableIstiodPods(two, answered(deps)).labelSelector).toBe('app=istiod');
+    // A Deployment not read, or one with only matchExpressions, leaves the namespace whole.
+    expect(unavailableIstiodPods(two, answered(deps.slice(0, 1)))).toEqual({
+      namespaces: ['istio-system'],
+    });
+  });
+
+  it("replaces the Deployment's reason with the Pods'", () => {
+    expect(reasons(answered(crashing))).toEqual([
+      [{ istiod: 'istio-system/istiod-1-29', reason: 'CrashLoopBackOff' }],
+      undefined,
+    ]);
+    expect(
+      stoppedIstiodsText(
+        stoppedIstiodGroups(
+          ['istio-system/istiod-1-29'],
+          withIstiodPodReasons(judged, answered(deployments), answered(crashing))[0]
+            .unavailableIstiods
+        )
+      )
+    ).toBe('istio-system/istiod-1-29, which is not available (CrashLoopBackOff)');
+  });
+
+  // Some Pods run and crash while a quota keeps the rest from being created.
+  it('keeps a Deployment that cannot create Pods saying so after the Pods', () => {
+    const quota = [
+      istiodDeployment('1-29', 2, { available: false, replicaFailure: 'FailedCreate' }),
+      istiodDeployment('1-28', 0),
+    ];
+    expect(reasons(answered(crashing), quota)[0]).toEqual([
+      { istiod: 'istio-system/istiod-1-29', reason: 'CrashLoopBackOff, FailedCreate' },
+    ]);
+    expect(reasons(answered([]), quota)[0]).toEqual([
+      { istiod: 'istio-system/istiod-1-29', reason: 'MinimumReplicasUnavailable' },
+    ]);
+  });
+
+  it("keeps the Deployment's reason where the Pods say nothing or were not read", () => {
+    const deploymentsReason = [
+      [{ istiod: 'istio-system/istiod-1-29', reason: 'MinimumReplicasUnavailable' }],
+      undefined,
+    ];
+    for (const pods of [
+      null,
+      answered(crashing, [{ namespace: 'istio-system' }]),
+      answered(crashing, [{}]),
+      answered([istiodPod('1-29')]),
+      answered([]),
+    ]) {
+      expect(reasons(pods)).toEqual(deploymentsReason);
+    }
+  });
+
+  it("reads each injector's Pods from its own cluster", () => {
+    const inCluster = (cluster: string) =>
+      namespaceInjectors([{ cluster, jsonData: revisionWebhooks('1-29') }]);
+    const deps = answered([
+      istiodDeployment('1-29', 1, { available: false, cluster: 'a' }),
+      istiodDeployment('1-29', 1, { available: false, cluster: 'b' }),
+    ]);
+    const both = injectorsWithBackends(
+      [...inCluster('a'), ...inCluster('b')],
+      answered([istiodService('1-29', 'a'), istiodService('1-29', 'b')]),
+      deps,
+      answered([])
+    );
+    const pods: Parameters<typeof withIstiodPodReasons>[2] = {
+      items: [istiodPod('1-29', { cluster: 'b', waiting: 'ImagePullBackOff' })],
+      failures: [],
+      answeredClusters: ['b'],
+    };
+    expect(
+      withIstiodPodReasons(both, deps, pods).map(
+        injector => injector.unavailableIstiods?.[0].reason
+      )
+    ).toEqual(['MinimumReplicasUnavailable', 'ImagePullBackOff']);
   });
 });
 

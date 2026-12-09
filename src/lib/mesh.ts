@@ -4,6 +4,7 @@ import {
   injectionCheck,
   InjectorState,
   injectorsUnconfirmed,
+  InjectorWebhooks,
   NamespaceInjector,
   PodInjection,
   podInjection,
@@ -75,6 +76,19 @@ export interface MeshState {
   injectorEffect?: string;
   /** With `injectorStopped`, how many injectors that select the namespace call those istiods. */
   injectorStoppedWebhooks?: number;
+  /**
+   * With `injectorStopped`, when other injectors that select the namespace
+   * are served by an available istiod but their `objectSelector` may leave
+   * out the pods the stopped ones are called for: their webhook
+   * configurations, sorted, and how many webhooks they are.
+   */
+  injectorBeside?: InjectorWebhooks;
+  /**
+   * With `injectorBeside`, the stopped injectors that reject pods
+   * (`failurePolicy: Fail`): they reject whatever the others would do, so
+   * their webhooks have to go.
+   */
+  injectorRejecting?: InjectorWebhooks;
   /**
    * An injector selects the namespace, but whether an istiod is available behind it
    * could not be read for its cluster and namespace, so it may be one that
@@ -182,6 +196,7 @@ export function namespaceMeshState(
       const rejecting = selecting.filter(rejectsPods);
       const calling = rejecting.length ? rejecting : selecting;
       const one = calling.length === 1;
+      const beside = rejecting.length ? servedBeside(selecting) : undefined;
       return injectorDown(
         reason,
         rev,
@@ -189,7 +204,9 @@ export function namespaceMeshState(
         calling,
         rejecting.length
           ? rejectedPodsClause(rejectedPods(rejecting), one)
-          : `new pods start without a sidecar, as ${ignoresFailure(one)}`
+          : `new pods start without a sidecar, as ${ignoresFailure(one)}`,
+        beside,
+        beside ? webhooksOf(rejecting) : undefined
       );
     }
     case 'unverified':
@@ -226,7 +243,8 @@ export function namespaceMeshState(
               : 'that '
           }no other sidecar injector is called for, if any, start without a sidecar, as ${ignoresFailure(
             one
-          )}`
+          )}`,
+          servedBeside(selecting)
         );
       }
       return {
@@ -243,15 +261,37 @@ export function namespaceMeshState(
 }
 
 /**
+ * Of the injectors that select a namespace, those whose istiod is
+ * available, to widen in place of stopped ones. Only an injector known to
+ * work is worth widening; one that could not be checked, or has no istiod
+ * to check, may be down as well. Undefined when there is none.
+ */
+function servedBeside(selecting: NamespaceInjector[]): InjectorWebhooks | undefined {
+  const served = selecting.filter(injector => injector.serving === 'served');
+  return served.length > 0 ? webhooksOf(served) : undefined;
+}
+
+function webhooksOf(injectors: NamespaceInjector[]): InjectorWebhooks {
+  return {
+    configurations: [...new Set(injectors.map(injector => injector.configuration))].sort(),
+    webhooks: injectors.length,
+  };
+}
+
+/**
  * A sidecar namespace whose `calling` injectors call stopped istiods,
- * with `effect` on its new pods.
+ * with `effect` on its new pods, the injectors `beside` them whose istiod
+ * is available (`injectorBeside`), and, with those, the calling ones that
+ * reject pods (`injectorRejecting`).
  */
 function injectorDown(
   reason: string,
   revision: string | undefined,
   dataplane: string | undefined,
   calling: NamespaceInjector[],
-  effect: string
+  effect: string,
+  beside?: InjectorWebhooks,
+  rejecting?: InjectorWebhooks
 ): MeshState {
   const stopped = [...new Set(calling.flatMap(injector => injector.stoppedIstiods ?? []))].sort();
   const unavailable = unavailableOf(calling);
@@ -266,6 +306,8 @@ function injectorDown(
     ...(unavailable.length > 0 ? { injectorUnavailable: unavailable } : {}),
     injectorEffect: effect,
     injectorStoppedWebhooks: calling.length,
+    ...(beside ? { injectorBeside: beside } : {}),
+    ...(rejecting ? { injectorRejecting: rejecting } : {}),
     ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
   };
 }

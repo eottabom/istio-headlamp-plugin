@@ -550,6 +550,33 @@ test('a Namespace page shows enrolment, waypoint and revision', async ({ page })
   await expect(section.getByText('default (no istio.io/rev label)')).toBeVisible();
 });
 
+// dev/sample-istio-config-extra.yaml: an istiod that cannot be scheduled
+// behind a team=payments injector, beside a working one for team=web.
+test('a Namespace page says why an injector is down and to widen the one beside it', async ({
+  page,
+}) => {
+  await go(page, '/namespaces/e2e-injector-open');
+  const alert = page.getByRole('alert').filter({ hasText: 'istio-system/istiod-e2e-stopped' });
+  await expect(alert).toContainText('which is not available (Unschedulable)');
+  await expect(alert).toContainText('start without a sidecar');
+  await expect(alert).toContainText(
+    "widen the other injector's objectSelector (in e2e-injector-web) to those pods."
+  );
+});
+
+test('a Namespace page says to widen before removing an injector that rejects pods', async ({
+  page,
+}) => {
+  await go(page, '/namespaces/e2e-injector-closed');
+  const alert = page.getByRole('alert').filter({ hasText: 'istio-system/istiod-e2e-stopped' });
+  await expect(alert).toContainText(
+    'new pods matching its object selector (team=payments) are rejected'
+  );
+  await expect(alert).toContainText(
+    "widen the other injector's objectSelector (in e2e-injector-web) to those pods, then remove the stopped injector's webhook (in e2e-stopped-closed)."
+  );
+});
+
 /** Plugin settings, as Headlamp keeps them in localStorage, set before the page loads. */
 const withSettings = (page: Page, settings: object) =>
   page.addInitScript(

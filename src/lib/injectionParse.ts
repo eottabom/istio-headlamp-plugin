@@ -236,21 +236,8 @@ export function injectorsWithBackends(
     if (!service) return { ...injector, serving: 'unknown' };
     const here = (o: BackendObject) =>
       o.cluster === injector.cluster && o.metadata.namespace === service.namespace;
-    // `pending` or `unreadable` when the list cannot answer for this Service.
-    const unanswered = (list: BackendList): InjectorServing | undefined => {
-      if (!list) return 'pending';
-      const failed = list.failures.some(
-        f =>
-          (!f.cluster || f.cluster === injector.cluster) &&
-          (!f.namespace || f.namespace === service.namespace)
-      );
-      if (failed) return 'unreadable';
-      return list.answeredClusters &&
-        injector.cluster !== undefined &&
-        !list.answeredClusters.includes(injector.cluster)
-        ? 'pending'
-        : undefined;
-    };
+    const unanswered = (list: BackendList) =>
+      listUnanswered(list, injector.cluster, service.namespace);
     const judged = (serving: InjectorServing): NamespaceInjector => ({ ...injector, serving });
 
     const servicesUnanswered = unanswered(services);
@@ -267,16 +254,17 @@ export function injectorsWithBackends(
         selectorMatches({ matchLabels: selector }, d.jsonData?.spec?.template?.metadata?.labels)
     );
     if (behind.length === 0) return judged('unknown');
-    const running = behind.filter(isRunningIstiod);
-    if (running.some(istiodAnswers)) return judged('served');
 
     // An EndpointSlice names a Service port by its name, `""` for a lone
     // unnamed one. Without that port the API server cannot resolve the call
-    // at all, a misconfiguration this does not try to word.
+    // at all, so not even an available istiod answers it: a misconfiguration
+    // this does not try to word.
     const port = ((svc!.jsonData?.spec?.ports ?? []) as { name?: string; port?: number }[]).find(
       p => p?.port === service.port
     );
     if (!port) return judged('unknown');
+    const running = behind.filter(isRunningIstiod);
+    if (running.some(istiodAnswers)) return judged('served');
     const slicesUnanswered = unanswered(endpointSlices);
     if (slicesUnanswered) return judged(slicesUnanswered);
     const endpoints = endpointSlices!.items
@@ -335,6 +323,212 @@ export function injectorsWithBackends(
         : {}),
     };
   });
+}
+
+/**
+ * `pending` or `unreadable` when the list cannot answer for this cluster
+ * and namespace: it has not answered there yet, or it failed there.
+ */
+function listUnanswered(
+  list: BackendList,
+  cluster: string | undefined,
+  namespace: string
+): 'pending' | 'unreadable' | undefined {
+  if (!list) return 'pending';
+  const failed = list.failures.some(
+    f => (!f.cluster || f.cluster === cluster) && (!f.namespace || f.namespace === namespace)
+  );
+  if (failed) return 'unreadable';
+  return list.answeredClusters && cluster !== undefined && !list.answeredClusters.includes(cluster)
+    ? 'pending'
+    : undefined;
+}
+
+/**
+ * Where to list the Pods of the istiods that run but are not available
+ * (`unavailableIstiods`) for `withIstiodPodReasons`: their namespaces,
+ * sorted, and a `labelSelector` of the `matchLabels` their Deployments'
+ * selectors share (`app=istiod` for the chart's revisions), so the list
+ * leaves out ztunnel, istio-cni and gateways there. Undefined when they
+ * share none; each Deployment's own selector still decides which Pods
+ * are its.
+ */
+export function unavailableIstiodPods(
+  injectors: NamespaceInjector[],
+  deployments: BackendList
+): { namespaces: string[]; labelSelector?: string } {
+  const down = injectors.filter(
+    injector => injector.service && injector.unavailableIstiods?.length
+  );
+  const namespaces = [...new Set(down.map(injector => injector.service!.namespace))].sort();
+  const selectors = down.flatMap(injector =>
+    injector.unavailableIstiods!.map(
+      u =>
+        istiodDeploymentOf(injector, u, deployments)?.jsonData?.spec?.selector?.matchLabels as
+          | Record<string, string>
+          | undefined
+    )
+  );
+  if (selectors.length === 0 || selectors.some(labels => !labels)) return { namespaces };
+  const shared = Object.entries(selectors[0]!)
+    .filter(([key, value]) => selectors.every(labels => labels![key] === value))
+    .sort(([a], [b]) => a.localeCompare(b));
+  return shared.length > 0
+    ? { namespaces, labelSelector: shared.map(([key, value]) => `${key}=${value}`).join(',') }
+    : { namespaces };
+}
+
+/** The Deployment of a stopped istiod, from its injector's cluster and Service namespace. */
+function istiodDeploymentOf(
+  injector: NamespaceInjector,
+  unavailable: UnavailableIstiod,
+  deployments: BackendList
+): BackendObject | undefined {
+  const namespace = injector.service?.namespace;
+  return deployments?.items.find(
+    d =>
+      d.cluster === injector.cluster &&
+      d.metadata.namespace === namespace &&
+      `${namespace}/${d.metadata.name}` === unavailable.istiod
+  );
+}
+
+/**
+ * Replaces the Deployment's reason of each istiod that is not available
+ * with what its Pods say (`istiodPodReasons`), where the Pods of its
+ * cluster and namespace were listed. A Deployment that cannot create Pods
+ * (`ReplicaFailure`, e.g. `FailedCreate` over a quota) keeps that reason
+ * after the Pods'. Where the Pods were not listed, or none of them says,
+ * the Deployment's reason stays.
+ */
+export function withIstiodPodReasons(
+  injectors: NamespaceInjector[],
+  deployments: BackendList,
+  pods: BackendList
+): NamespaceInjector[] {
+  return injectors.map(injector => {
+    const { service, unavailableIstiods } = injector;
+    if (!service || !unavailableIstiods?.length || !deployments) return injector;
+    if (listUnanswered(pods, injector.cluster, service.namespace)) return injector;
+    const podsHere = pods!.items.filter(
+      pod => pod.cluster === injector.cluster && pod.metadata.namespace === service.namespace
+    );
+    return {
+      ...injector,
+      unavailableIstiods: unavailableIstiods.map(u => {
+        const deployment = istiodDeploymentOf(injector, u, deployments);
+        if (!deployment) return u;
+        const fromPods = istiodPodReasons(
+          podsHere,
+          deployment.metadata.name,
+          deployment.jsonData?.spec?.selector
+        );
+        if (fromPods.length === 0) return u;
+        const failure = (
+          (deployment.jsonData?.status?.conditions ?? []) as {
+            type?: string;
+            status?: string;
+            reason?: string;
+          }[]
+        ).find(c => c?.type === 'ReplicaFailure' && c.status === 'True')?.reason;
+        return {
+          ...u,
+          reason: [...new Set([...fromPods, ...(failure ? [failure] : [])])].join(', '),
+        };
+      }),
+    };
+  });
+}
+
+interface ContainerStatus {
+  ready?: boolean;
+  restartCount?: number;
+  state?: {
+    waiting?: { reason?: string };
+    running?: object;
+    terminated?: { reason?: string; exitCode?: number };
+  };
+  lastState?: { terminated?: { reason?: string } };
+}
+
+/**
+ * Why an istiod's Pods are not ready, as the Pods say. For each Pod, the
+ * first container that is not ready, init containers first and named
+ * `Init:<reason>` as Headlamp and `kubectl get pods` name them: its
+ * waiting reason (`CrashLoopBackOff`, `ImagePullBackOff`,
+ * `CreateContainerConfigError`), or the reason it exited (`Error`,
+ * `OOMKilled`), or, running again after a restart, the reason it last
+ * exited, marked `(last exit)` since that may be long past. Measured on
+ * Kubernetes 1.37.0, a container that keeps exiting is `terminated` with
+ * `Error` for its first back-offs, `waiting` with `CrashLoopBackOff`
+ * later, and runs for a moment in between. Otherwise the reason the Pod
+ * is not scheduled (`Unschedulable`, where `kubectl` shows the phase,
+ * `Pending`).
+ *
+ * The Pods are those of the Deployment named `deployment`: its `selector`
+ * picks them, and their controlling ReplicaSet is the Deployment's, named
+ * `<deployment>-<pod-template-hash>` by the Deployment controller; another
+ * Pod with the same labels, such as a Job's, is not counted. Finished and
+ * terminating ones are left out. During a rollout the old and new Pods can
+ * differ (`CrashLoopBackOff, ErrImagePull`), so each reason is named once,
+ * in the order of the Pods' names. Empty when none says, as for a
+ * container that runs, has not restarted and fails its readiness probe.
+ */
+export function istiodPodReasons(
+  pods: BackendObject[],
+  deployment: string,
+  selector: LabelSelector | null | undefined
+): string[] {
+  // A Deployment always has a selector; without one, no Pod is known to be its.
+  if (!selector) return [];
+  const owned = (pod: BackendObject) => {
+    const hash = pod.metadata.labels?.['pod-template-hash'];
+    const owner = (
+      (pod.jsonData?.metadata?.ownerReferences ?? []) as {
+        kind?: string;
+        name?: string;
+        controller?: boolean;
+      }[]
+    ).find(o => o?.controller);
+    return !!hash && owner?.kind === 'ReplicaSet' && owner.name === `${deployment}-${hash}`;
+  };
+  const live = pods
+    .filter(pod => selectorMatches(selector, pod.metadata.labels) && owned(pod))
+    .filter(pod => {
+      const phase = pod.jsonData?.status?.phase;
+      return (
+        !pod.jsonData?.metadata?.deletionTimestamp && phase !== 'Succeeded' && phase !== 'Failed'
+      );
+    })
+    .sort((a, b) => a.metadata.name.localeCompare(b.metadata.name));
+  const reasons = live.map(pod => {
+    const status = pod.jsonData?.status ?? {};
+    const inits = (status.initContainerStatuses ?? []) as ContainerStatus[];
+    const why = (c: ContainerStatus): string | undefined => {
+      if (c?.ready === true) return undefined;
+      const now = c?.state?.waiting?.reason ?? c?.state?.terminated?.reason;
+      if (now) return now;
+      const last =
+        c?.state?.running && (c.restartCount ?? 0) > 0
+          ? c.lastState?.terminated?.reason
+          : undefined;
+      return last ? `${last} (last exit)` : undefined;
+    };
+    // An init container that exited 0 is done, not failing.
+    const init = inits
+      .filter(c => c?.state?.terminated?.exitCode !== 0)
+      .map(why)
+      .find(Boolean);
+    if (init) return `Init:${init}`;
+    const container = ((status.containerStatuses ?? []) as ContainerStatus[])
+      .map(why)
+      .find(Boolean);
+    if (container) return container;
+    return (
+      (status.conditions ?? []) as { type?: string; status?: string; reason?: string }[]
+    ).find(c => c?.type === 'PodScheduled' && c.status === 'False' && c.reason)?.reason;
+  });
+  return [...new Set(reasons.filter((r): r is string => !!r))];
 }
 
 /** How stopped istiods are down: all scaled to zero, all not available, or some of each. */
@@ -461,11 +655,29 @@ export function stoppedUpdatesClause(how: StoppedHow, count: number): string {
   } no configuration updates`;
 }
 
+/** Webhooks by their configurations, sorted, and how many they are. */
+export interface InjectorWebhooks {
+  configurations: string[];
+  webhooks: number;
+}
+
 /**
  * What to do about the stopped istiods, as a sentence: scale them up,
- * or check why none of their Pods is ready; or relabel.
+ * or check why none of their Pods is ready; or relabel the namespace.
+ * With `beside`, the other injectors that select the namespace and whose
+ * istiod is available (`injectorBeside`): widening their `objectSelector`
+ * instead, since relabelling can drop them too. With `rejecting` as well,
+ * the stopped injectors that reject pods (`injectorRejecting`), which
+ * keep rejecting until their webhooks are removed, once the others are
+ * called for those pods. In pieces, the webhook
+ * configurations marked `names`, so a page can set them apart.
  */
-export function stoppedRemedy(how: StoppedHow, count: number): string {
+export function stoppedRemedyParts(
+  how: StoppedHow,
+  count: number,
+  beside?: InjectorWebhooks,
+  rejecting?: InjectorWebhooks
+): { text: string; names?: boolean }[] {
   const one = count === 1;
   const fix = {
     'scaled-to-zero': `Scale ${one ? 'it' : 'them'} up`,
@@ -474,7 +686,46 @@ export function stoppedRemedy(how: StoppedHow, count: number): string {
     } events and pods to see why no pod is ready`,
     mixed: 'Scale up or repair them',
   }[how];
-  return `${fix}, or relabel the namespace for a revision whose istiod is available.`;
+  if (!beside?.configurations.length) {
+    return [{ text: `${fix}, or relabel the namespace for a revision whose istiod is available.` }];
+  }
+  const widen = `widen ${
+    beside.webhooks === 1 ? "the other injector's" : "another injector's"
+  } objectSelector (in `;
+  const besideNames = { text: orList(beside.configurations), names: true };
+  if (!rejecting?.configurations.length) {
+    return [{ text: `${fix}, or ${widen}` }, besideNames, { text: ') to those pods.' }];
+  }
+  // Widening first: removed first, the webhook would let the pods a
+  // controller keeps retrying start without a sidecar in between.
+  return [
+    { text: `${fix}, or ${widen}` },
+    besideNames,
+    {
+      text: `) to those pods, then remove ${
+        rejecting.webhooks === 1
+          ? "the stopped injector's webhook"
+          : "the stopped injectors' webhooks"
+      } (in `,
+    },
+    { text: andList(rejecting.configurations), names: true },
+    { text: ').' },
+  ];
+}
+
+/** `a`, `a or b`, `a, b, or c`. */
+function orList(items: string[]): string {
+  return joinList(items, 'or');
+}
+
+/** `a`, `a and b`, `a, b, and c`. */
+function andList(items: string[]): string {
+  return joinList(items, 'and');
+}
+
+function joinList(items: string[], word: string): string {
+  if (items.length <= 2) return items.join(` ${word} `);
+  return `${items.slice(0, -1).join(', ')}, ${word} ${items[items.length - 1]}`;
 }
 
 /**

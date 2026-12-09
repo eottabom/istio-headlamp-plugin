@@ -21,7 +21,10 @@ echo "==> Gateway API CRDs"
 kubectl apply -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.3.0/standard-install.yaml"
 
 echo "==> Istio ${ISTIO_VERSION} (ambient profile)"
-istioctl install --set profile=ambient --set values.global.tag="${ISTIO_VERSION}" --skip-confirmation
+# Istio 1.30 pulls from registry.istio.io by default, which Istio shuts down on
+# 2026-12-16: https://istio.io/latest/blog/2026/retirement-of-gcr.io-follow-up/
+istioctl install --set profile=ambient --set hub=docker.io/istio \
+  --set values.global.tag="${ISTIO_VERSION}" --skip-confirmation
 
 kubectl -n istio-system rollout status deploy/istiod --timeout=180s
 kubectl -n istio-system rollout status ds/ztunnel --timeout=180s

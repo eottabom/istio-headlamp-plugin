@@ -183,6 +183,11 @@ export type L7Coverage =
       incompatibleWaypoints?: string[];
       /** Waypoints whose `allowedRoutes` do not admit the policy's namespace, when relevant. */
       refusingWaypoints?: string[];
+      /**
+       * Gateways named by `istio.io/use-waypoint` that istiod sends the traffic
+       * to but does not run as waypoints, and why.
+       */
+      notWaypoints?: Array<{ name: string; reason: string }>;
     };
 
 export interface L7Subject {
@@ -231,11 +236,18 @@ export interface L7Inputs {
     };
   }>;
   /**
+   * Gateways that may be waypoints: their class is not `istio-waypoint` and
+   * the GatewayClasses that would say were not read (`splitWaypoints`).
+   */
+  undecidedWaypoints?: L7Inputs['waypoints'];
+  /** Why each Gateway, keyed `namespace/name`, is not a waypoint or may not be one. */
+  notWaypointWhy?: Record<string, string>;
+  /**
    * The GatewayClasses, whose labels and annotations may set the traffic a
    * waypoint handles and the listener it admits Services by; null when not
    * readable.
    */
-  gatewayClasses?: Array<{ metadata: { name: string } & WaypointClass }> | null;
+  gatewayClasses?: Array<{ cluster?: string; metadata: { name: string } & WaypointClass }> | null;
   gateways: Array<{
     cluster?: string;
     metadata: { name: string; namespace?: string; uid?: string; generation?: number };
@@ -322,12 +334,20 @@ export interface WaypointClass {
  * the Gateway alone; null where the classes were not read.
  */
 export function waypointClassOf(
-  waypoint: { jsonData?: { spec?: { gatewayClassName?: string } } },
-  classes: Array<{ metadata: { name: string } & WaypointClass }> | null | undefined
+  waypoint: { cluster?: string; jsonData?: { spec?: { gatewayClassName?: string } } },
+  classes:
+    | Array<{ cluster?: string; metadata: { name: string } & WaypointClass }>
+    | null
+    | undefined
 ): WaypointClass | null {
   if (!classes) return null;
   const name = waypoint.jsonData?.spec?.gatewayClassName;
-  const found = classes.find(c => c.metadata.name === name)?.metadata;
+  // A class of that name in another selected cluster is another mesh's.
+  const found = classes.find(
+    c =>
+      c.metadata.name === name &&
+      (!waypoint.cluster || !c.cluster || c.cluster === waypoint.cluster)
+  )?.metadata;
   return found ? { annotations: found.annotations, labels: found.labels } : {};
 }
 
@@ -808,6 +828,7 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
   const inPolicyCluster = (o: { cluster?: string }) =>
     !policy.cluster || !o.cluster || o.cluster === policy.cluster;
   const waypoints = inputs.waypoints.filter(inPolicyCluster);
+  const undecidedWaypoints = (inputs.undecidedWaypoints ?? []).filter(inPolicyCluster);
   const gateways = inputs.gateways.filter(inPolicyCluster);
 
   // Unless istiod is known to be patched, source.trustDomain may be an HTTP
@@ -1019,6 +1040,37 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
       reason: 'a targeted Service names a waypoint without a confirmed programmed address',
     };
   }
+  const named = bindings.filter(b => b.name && !b.disabled);
+  const sameGateway =
+    (b: (typeof bindings)[number]) => (g: { metadata: { name: string; namespace?: string } }) =>
+      g.metadata.name === b.name && g.metadata.namespace === (b.namespace ?? policyNs);
+  // A Gateway that is not a confirmed waypoint goes through the same checks
+  // as on the Service page (`waypointUse`): istiod binds the Service to it
+  // only where it handles Service traffic, has an address and admits the
+  // namespace. Bound but not run as a waypoint, it enforces no policy
+  // targeting the Service; one it may be is left open.
+  const bindingName = (b: (typeof bindings)[number]) => `${b.namespace ?? policyNs}/${b.name}`;
+  const gatewayUse = new Map(
+    named
+      .filter(b => !backing(b))
+      .flatMap(b => {
+        const g = gateways.find(sameGateway(b));
+        if (!g) return [];
+        const use = waypointUse(
+          g as WaypointGateway,
+          policyNs,
+          ns?.metadata.labels ?? null,
+          waypointClassOf(g as WaypointGateway, inputs.gatewayClasses),
+          {
+            is: undecidedWaypoints.some(sameGateway(b)) ? undefined : false,
+            why: inputs.notWaypointWhy?.[bindingName(b)],
+          }
+        );
+        return [[b, use] as const];
+      })
+  );
+  const maybe = named.filter(b => gatewayUse.get(b)?.state === 'unconfirmed');
+  const notWaypoint = named.filter(b => gatewayUse.get(b)?.state === 'not-waypoint');
   const live = bindings.filter(b => b.name && !b.disabled && backing(b));
 
   // A waypoint labelled waypoint-for=workload (or none), on the Gateway or its
@@ -1045,20 +1097,29 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
   // Only where every target is otherwise covered: a target with no fitting
   // waypoint is unenforced for certain, which an open one must not hide.
   if (
-    undecided.length > 0 &&
+    (undecided.length > 0 || maybe.length > 0) &&
     refused.length === 0 &&
     wrongKind.length === 0 &&
-    live.length === bindings.length
+    live.length + maybe.length === bindings.length
   ) {
-    const names = [...new Set(undecided.map(b => `${b.namespace ?? policyNs}/${b.name}`))];
+    const names = [...new Set(undecided.map(bindingName))];
+    const unread = inputs.gatewayClasses ? '' : ', as the GatewayClasses could not be read';
+    const reasons = [
+      ...[...new Map(maybe.map(b => [bindingName(b), gatewayUse.get(b)!])).entries()].map(
+        ([name, use]) => `for ${name}, ${use.state === 'unconfirmed' ? use.reason : ''}`
+      ),
+      ...(names.length > 0
+        ? [
+            `whether ${names.join(', ')} ${
+              names.length === 1 ? 'allows' : 'allow'
+            } Services from namespace ${policyNs} is not known${unread}`,
+          ]
+        : []),
+    ];
     return {
       state: 'unknown',
       requirements,
-      reason: `whether ${names.join(', ')} ${
-        names.length === 1 ? 'allows' : 'allow'
-      } Services from namespace ${policyNs} is not known${
-        inputs.gatewayClasses ? '' : ', as the GatewayClasses could not be read'
-      }`,
+      reason: reasons.join('; '),
     };
   }
 
@@ -1076,25 +1137,28 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     };
   }
 
-  const named = bindings.filter(b => b.name && !b.disabled);
-  if (named.length > live.length) {
-    const missing = [
-      ...new Set(
-        named.filter(b => !live.includes(b)).map(b => `${b.namespace ?? policyNs}/${b.name}`)
-      ),
-    ];
-    return missingTargets(missing, 'waypoint Gateway');
-  }
+  const missing = [
+    ...new Set(
+      named
+        // Only a name no Gateway answers to is missing; one that exists but
+        // takes no traffic leaves the Service unenforced.
+        .filter(b => !live.includes(b) && !gateways.some(sameGateway(b)))
+        .map(b => `${b.namespace ?? policyNs}/${b.name}`)
+    ),
+  ];
+  if (missing.length > 0) return missingTargets(missing, 'waypoint Gateway');
 
   // A targetRef for a Service whose traffic bypasses its waypoint is not handed
   // to ztunnel. Name every affected Service, including those pointing to a
   // workload-only waypoint, so mixed targets do not hide an unenforced policy.
+  // A Service whose Gateway may be a waypoint is not known to be unenforced.
   const unenrolled = targetedServices
     .filter(
       (_, i) =>
-        !live.includes(bindings[i]) ||
-        wrongKind.includes(bindings[i]) ||
-        refused.includes(bindings[i])
+        !maybe.includes(bindings[i]) &&
+        (!live.includes(bindings[i]) ||
+          wrongKind.includes(bindings[i]) ||
+          refused.includes(bindings[i]))
     )
     .map(svc => `${svc.metadata.namespace ?? policyNs}/${svc.metadata.name}`);
   const names = (list: typeof bindings) => [
@@ -1106,6 +1170,118 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     services: unenrolled,
     incompatibleWaypoints: names(wrongKind),
     ...(refused.length > 0 ? { refusingWaypoints: names(refused) } : {}),
+    ...(notWaypoint.length > 0
+      ? {
+          notWaypoints: [
+            ...new Map(
+              notWaypoint.map(b => {
+                const use = gatewayUse.get(b)!;
+                return [bindingName(b), use.state === 'not-waypoint' ? use.reason : ''];
+              })
+            ).entries(),
+          ].map(([name, reason]) => ({ name, reason })),
+        }
+      : {}),
+  };
+}
+
+export interface WaypointGateway {
+  metadata: {
+    name?: string;
+    namespace?: string;
+    generation?: number;
+    labels?: Record<string, string>;
+    annotations?: Record<string, string>;
+  };
+  jsonData?: {
+    spec?: { gatewayClassName?: string; listeners?: GatewayListener[] };
+    status?: {
+      addresses?: unknown[];
+      conditions?: Array<{ type?: string; status?: string; observedGeneration?: number }>;
+    };
+  };
+}
+
+export type WaypointUse =
+  /** Service traffic goes through this waypoint. */
+  | { state: 'serves' }
+  /**
+   * istiod would bind the Service to this Gateway, which runs no waypoint
+   * proxy: no policy targeting the Service is enforced there. Say why it is
+   * not a waypoint.
+   */
+  | { state: 'not-waypoint'; reason: string }
+  /** It does not: say why. */
+  | { state: 'bypassed'; reason: string }
+  | { state: 'unconfirmed'; reason: string };
+
+/**
+ * Whether a Service's traffic actually reaches the waypoint it names. Istio's
+ * waypoint guide asks three things of it: it handles `service` (or `all`)
+ * traffic, it has an address ("the named waypoint does not exist or has no
+ * address" sends traffic straight to the workload), and it allows attachment
+ * from the Service's namespace through a listener's `allowedRoutes`, which in
+ * Gateway API defaults to the Gateway's own namespace.
+ */
+export function waypointUse(
+  gateway: WaypointGateway,
+  serviceNamespace: string,
+  /** The Service's Namespace labels; null when not readable. */
+  namespaceLabels: Record<string, string> | null,
+  /** Its GatewayClass (`waypointClassOf`); null when not read. */
+  waypointClass: WaypointClass | null,
+  /**
+   * Whether the Gateway acts as a waypoint, and why not or why that is not
+   * known (`waypointBinding`). istiod binds a Service to any Gateway that
+   * passes the checks before it, so this is asked only once it would.
+   */
+  waypoint: { is: boolean | undefined; why?: string }
+): WaypointUse {
+  const unreadClass = ', as the GatewayClasses could not be read';
+  // istiod drops a Gateway without an address before asking anything else
+  // of it (gatewayToWaypointTransform).
+  if (!gateway.jsonData?.status?.addresses?.length) {
+    return { state: 'bypassed', reason: 'it has no address' };
+  }
+  const handles = waypointHandles(gateway, waypointClass);
+  if (handles === undefined) {
+    return { state: 'unconfirmed', reason: `the traffic it handles is not known${unreadClass}` };
+  }
+  if (handles !== 'service' && handles !== 'all') {
+    return { state: 'bypassed', reason: `it handles ${handles} traffic, not Service traffic` };
+  }
+  if (!hasProgrammedAddress(gateway)) {
+    return { state: 'unconfirmed', reason: 'its address is not confirmed as programmed' };
+  }
+  const allowed = waypointAdmits(gateway, serviceNamespace, namespaceLabels, waypointClass);
+  if (allowed && waypoint.is === false) {
+    return {
+      state: 'not-waypoint',
+      reason: waypoint.why ?? 'its GatewayClass is not a waypoint class',
+    };
+  }
+  if (allowed && waypoint.is === undefined) {
+    return {
+      state: 'unconfirmed',
+      reason: `whether its Gateway acts as a waypoint is not known${
+        waypointClass === null ? unreadClass : waypoint.why ? ` (${waypoint.why})` : ''
+      }`,
+    };
+  }
+  if (allowed) {
+    return { state: 'serves' };
+  }
+  if (allowed === undefined) {
+    return {
+      state: 'unconfirmed',
+      reason: `whether it allows Services from namespace ${serviceNamespace} is not known${
+        waypointClass === null ? unreadClass : ''
+      }`,
+    };
+  }
+  return {
+    state: 'bypassed',
+    reason: `its allowedRoutes do not admit namespace ${serviceNamespace}`,
   };
 }
 

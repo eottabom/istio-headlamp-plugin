@@ -20,7 +20,6 @@ const policy = (namespace: string, targetRefs: TargetRefLike[], cluster?: string
 const WAYPOINT: WaypointTarget = {
   name: 'shop-waypoint',
   namespace: 'shop',
-  gatewayClassName: 'istio-waypoint',
 };
 const ROOT: MeshRoot = { state: 'known', namespace: 'istio-system' };
 
@@ -85,17 +84,13 @@ describe('waypointRefMatch', () => {
     expect(
       waypointRefMatch(classRef('istio-waypoint', { group: undefined }), 'istio-system', WAYPOINT)
     ).toBeUndefined();
-    expect(
-      waypointRefMatch(classRef(), 'istio-system', { ...WAYPOINT, gatewayClassName: undefined })
-    ).toBeUndefined();
   });
 
-  it('matches only the istio-waypoint class, as istiod does, whatever the Gateway class', () => {
-    // A Service may name a Gateway of another class with use-waypoint; istiod
-    // runs no such Gateway as a waypoint, so no GatewayClass ref reaches it.
-    const ingress = { ...WAYPOINT, gatewayClassName: 'istio' };
-    expect(waypointRefMatch(classRef('istio'), 'istio-system', ingress)).toBeUndefined();
-    expect(waypointRefMatch(classRef(), 'istio-system', ingress)).toBeUndefined();
+  it('matches only the istio-waypoint class name, as istiod does, whatever the waypoint class', () => {
+    // A waypoint of a custom class of the mesh controller is still attached by
+    // a ref to istio-waypoint, and not by a ref to its own class.
+    expect(waypointRefMatch(classRef('custom-waypoint'), 'istio-system', WAYPOINT)).toBeUndefined();
+    expect(waypointRefMatch(classRef(), 'istio-system', WAYPOINT)).toBe('gateway-class');
   });
 
   it('ignores other kinds', () => {

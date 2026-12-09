@@ -1,7 +1,7 @@
 import { Icon } from '@iconify/react';
 import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Box, Chip, IconButton, InputAdornment, TextField, Typography } from '@mui/material';
-import { ReactNode, useState } from 'react';
+import { Fragment, ReactNode, useState } from 'react';
 import {
   attachmentKind,
   ignoredTrustDomainEffects,
@@ -355,7 +355,14 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
               {coverage.refusingWaypoints.length === 1 ? 'does' : 'do'} not admit Services from this
               namespace: <Mono>allowedRoutes</Mono> leave it out.
             </>
-          )}{' '}
+          )}
+          {coverage.notWaypoints?.map(({ name, reason }) => (
+            <Fragment key={name}>
+              {' '}
+              <Mono>{name}</Mono> is not run as a waypoint: {reason}, so policies that target a
+              Service are not enforced through it.
+            </Fragment>
+          ))}{' '}
           The policy is not enforced for those targets
           {coverage.requirements.length ? ', leaving these conditions unchecked:' : '.'}
         </Typography>

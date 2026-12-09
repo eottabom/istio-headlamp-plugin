@@ -17,14 +17,14 @@ import {
   useControlPlaneNamespace,
 } from './controlPlane';
 import { isIstioCrdGroup } from './detectParse';
-import { ISTIO_SYSTEM_NAMESPACE, WAYPOINT_GATEWAY_CLASS } from './labels';
+import { ISTIO_SYSTEM_NAMESPACE } from './labels';
 import { hiddenNamespaces, limitedOnlyBySettings } from './readScope';
 import { useCoveredList, useReadScope } from './useReadScope';
 
 const CRD = K8s.ResourceClasses.CustomResourceDefinition;
 const Deployment = K8s.ResourceClasses.Deployment;
 const DaemonSet = K8s.ResourceClasses.DaemonSet;
-const GatewayClass = K8s.ResourceClasses.Gateway;
+const GatewayResource = K8s.ResourceClasses.Gateway;
 
 const REVISION_CRD = `${ControlPlaneRevision.apiName}.mesh.cloud.google.com`;
 const NO_REVISIONS: ControlPlaneRevision[] = [];
@@ -105,8 +105,6 @@ export interface MeshStatus {
   ztunnel: any | null;
   /** istio-cni DaemonSet; required by ambient, optional otherwise. */
   cni: any | null;
-  /** Gateways whose class is `istio-waypoint`. */
-  waypoints: any[];
   /** Gateway listing could not be read, so waypoint attachment is unconfirmed. */
   gatewayUnknown: boolean;
   /** Gateway listing is still pending. */
@@ -230,7 +228,7 @@ export function useMeshStatus(cluster?: string): MeshStatus {
   // false; calling that "not managed" flashed the "No istiod" warning. The
   // list state also waits for every selected cluster.
   const lookup = managedLookup(revisionCrd, revisionList.state !== 'loading', revisionQuery.errors);
-  const { query: gatewayQuery, list: gatewayList } = useCoveredList(GatewayClass, { cluster });
+  const { query: gatewayQuery, list: gatewayList } = useCoveredList(GatewayResource, { cluster });
   const [gateways, gatewayError] = gatewayQuery;
   const gatewayListState = gatewayList.state;
   const gatewayListBySettings = limitedOnlyBySettings(gatewayList);
@@ -276,10 +274,6 @@ export function useMeshStatus(cluster?: string): MeshStatus {
       hiddenNamespaces: hiddenKey ? hiddenKey.split(',') : [],
     });
 
-    const waypoints = (gateways ?? []).filter(
-      g => (g.jsonData as any)?.spec?.gatewayClassName === WAYPOINT_GATEWAY_CLASS
-    );
-
     return {
       namespace: controlPlane.namespace,
       istiod,
@@ -302,7 +296,6 @@ export function useMeshStatus(cluster?: string): MeshStatus {
       ztunnel,
       cni,
       gateways: gateways ?? [],
-      waypoints,
       gatewayUnknown: Boolean(gatewayError),
       gatewayLoading: gatewayListState === 'loading',
       gatewayListState,

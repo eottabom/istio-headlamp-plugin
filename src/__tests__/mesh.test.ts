@@ -915,6 +915,23 @@ describe('istioInfraRole', () => {
     expect(istioInfraRole(asObj(pod('waypoint')))).toBe('waypoint proxy');
   });
 
+  // istiod marks a waypoint's Pods by its controller, whatever the class is called.
+  it('recognises a waypoint of a custom GatewayClass by its controller label', () => {
+    const proxy = (managed: string) =>
+      asObj({
+        metadata: {
+          name: 'p',
+          namespace: 'shop',
+          labels: {
+            'gateway.istio.io/managed': managed,
+            'gateway.networking.k8s.io/gateway-class-name': 'custom-waypoint',
+          },
+        },
+      });
+    expect(istioInfraRole(proxy('istio.io-mesh-controller'))).toBe('waypoint proxy');
+    expect(istioInfraRole(proxy('istio.io-gateway-controller'))).toBe('Istio gateway proxy');
+  });
+
   it('recognises the control plane and the CNI installer', () => {
     expect(istioInfraRole(asObj(pod('istiod')))).toBe('Istio istiod');
     expect(istioInfraRole(asObj(pod('istio-cni')))).toBe('Istio istio-cni');

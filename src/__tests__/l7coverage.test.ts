@@ -2113,3 +2113,145 @@ describe('a waypoint whose GatewayClass decides', () => {
     );
   });
 });
+
+// A Gateway of a custom class is a waypoint only if its GatewayClass says so.
+describe('a waypoint of a GatewayClass that could not be read', () => {
+  it('is unknown rather than a dangling target', () => {
+    const result = resolveL7Coverage(policy(), {
+      ...READY,
+      waypoints: [],
+      undecidedWaypoints: [waypoint('shop-waypoint', 'shop')],
+      gatewayClasses: null,
+    });
+    expect(result).toEqual({
+      state: 'unknown',
+      requirements: ['rules[0].to[0].operation.methods'],
+      reason:
+        'for shop/shop-waypoint, the traffic it handles is not known, as the GatewayClasses could not be read',
+    });
+  });
+
+  // An open target must not hide one that is unenforced for certain.
+  it('does not hide a target that is unenforced for certain', () => {
+    const result = resolveL7Coverage(
+      policy({
+        targetRefs: [
+          { kind: 'Service', name: 'reviews' },
+          { kind: 'Service', name: 'ratings' },
+        ],
+      }),
+      {
+        ...READY,
+        waypoints: [],
+        undecidedWaypoints: [waypoint('shop-waypoint', 'shop')],
+        gatewayClasses: null,
+        namespaces: [namespace('shop', { 'istio.io/dataplane-mode': 'ambient' })],
+        services: [
+          service('reviews', 'shop', { 'istio.io/use-waypoint': 'shop-waypoint' }),
+          service('ratings', 'shop'),
+        ],
+      }
+    );
+    expect(result).toMatchObject({ state: 'unenforced', services: ['shop/ratings'] });
+  });
+});
+
+// istiod sends the traffic to any Gateway with an address, waypoint or not.
+describe('a Service bound to a Gateway that is not a waypoint', () => {
+  it('is unenforced, naming the Gateway, rather than a dangling target', () => {
+    const result = resolveL7Coverage(policy(), {
+      ...READY,
+      waypoints: [],
+      gateways: [waypoint('shop-waypoint', 'shop')],
+      notWaypointWhy: { 'shop/shop-waypoint': 'its GatewayClass istio uses x' },
+    });
+    expect(result).toMatchObject({
+      state: 'unenforced',
+      services: ['shop/reviews'],
+      notWaypoints: [{ name: 'shop/shop-waypoint', reason: 'its GatewayClass istio uses x' }],
+    });
+  });
+
+  // istiod binds the Service only where the Gateway admits its namespace,
+  // as on the Service page: a Same listener in another namespace does not.
+  it('is unenforced without naming a Gateway in another namespace that does not admit it', () => {
+    const ingress = (from?: string) => ({
+      ...waypoint('ingress', 'infra'),
+      jsonData: {
+        ...waypoint('ingress', 'infra').jsonData,
+        spec: {
+          gatewayClassName: 'istio',
+          listeners: [
+            {
+              name: 'mesh',
+              port: 15008,
+              protocol: 'HBONE',
+              ...(from ? { allowedRoutes: { namespaces: { from } } } : {}),
+            },
+          ],
+        },
+      },
+    });
+    const run = (gateway: ReturnType<typeof ingress>) =>
+      resolveL7Coverage(policy(), {
+        ...READY,
+        waypoints: [],
+        gateways: [gateway],
+        services: [
+          service('reviews', 'shop', {
+            'istio.io/use-waypoint': 'ingress',
+            'istio.io/use-waypoint-namespace': 'infra',
+          }),
+        ],
+        notWaypointWhy: {
+          'infra/ingress': "its GatewayClass istio is one of Istio's built-in gateway classes",
+        },
+      });
+    const refused = run(ingress());
+    expect(refused).toMatchObject({ state: 'unenforced', services: ['shop/reviews'] });
+    expect(refused).not.toHaveProperty('notWaypoints');
+    // Admitted, istiod binds it there: named, with why it is no waypoint.
+    expect(run(ingress('All'))).toMatchObject({
+      state: 'unenforced',
+      notWaypoints: [
+        {
+          name: 'infra/ingress',
+          reason: "its GatewayClass istio is one of Istio's built-in gateway classes",
+        },
+      ],
+    });
+  });
+
+  // Without an address istiod binds nothing, whatever the class: no doubt left.
+  it('is unenforced without naming a Gateway that has no address', () => {
+    const unaddressed = {
+      ...waypoint('shop-waypoint', 'shop'),
+      jsonData: { status: { addresses: [], conditions: [] } },
+    };
+    for (const inputs of [
+      { gateways: [unaddressed] },
+      { gateways: [unaddressed], undecidedWaypoints: [unaddressed], gatewayClasses: null },
+    ]) {
+      const result = resolveL7Coverage(policy(), { ...READY, waypoints: [], ...inputs });
+      expect(result).toMatchObject({ state: 'unenforced', services: ['shop/reviews'] });
+      expect(result).not.toHaveProperty('notWaypoints');
+    }
+  });
+
+  it('gives the reason a Gateway is left open', () => {
+    const gw = waypoint('shop-waypoint', 'shop');
+    const result = resolveL7Coverage(policy(), {
+      ...READY,
+      waypoints: [],
+      undecidedWaypoints: [gw],
+      notWaypointWhy: {
+        'shop/shop-waypoint': "its GatewayClass e is Istio's east-west gateway class",
+      },
+    });
+    expect(result).toMatchObject({
+      state: 'unknown',
+      reason:
+        "for shop/shop-waypoint, whether its Gateway acts as a waypoint is not known (its GatewayClass e is Istio's east-west gateway class)",
+    });
+  });
+});

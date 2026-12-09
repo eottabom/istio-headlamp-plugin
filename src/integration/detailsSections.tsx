@@ -30,6 +30,7 @@ import { EffectiveMtls, effectiveMtls, namespaceWidePolicies } from '../lib/peer
 import { LIMITED_BY_SETTINGS, limitedOnlyBySettings, ListCoverage } from '../lib/readScope';
 import { policiesForService, WaypointUse, waypointUse } from '../lib/servicePolicies';
 import { useCoveredList } from '../lib/useReadScope';
+import { waypointBinding } from '../lib/waypointClass';
 import { detailRouteName, IstioObject } from '../resources/base';
 import { DestinationRule, ServiceEntry, VirtualService } from '../resources/networking';
 import { AuthorizationPolicy, PeerAuthentication } from '../resources/security';
@@ -184,6 +185,7 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const waypointGateway = (gatewayQuery.items ?? []).find(
     g => g.metadata.name === waypoint.name && g.metadata.namespace === waypointNamespace
   );
+  const gatewayClasses = classList.state === 'complete' ? classQuery.items : null;
   const use: WaypointUse | undefined = !usesWaypoint
     ? undefined
     : gatewayState === 'loading' || classList.state === 'loading'
@@ -201,10 +203,8 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
         waypointGateway as any,
         namespace,
         ns ? ns.metadata.labels ?? {} : null,
-        waypointClassOf(
-          waypointGateway as any,
-          classList.state === 'complete' ? classQuery.items : null
-        )
+        waypointClassOf(waypointGateway as any, gatewayClasses),
+        waypointBinding(waypointGateway as any, gatewayClasses as any)
       );
   const unknown = waypointUnknown(resource, namespaces, ns);
 
@@ -229,7 +229,6 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
           ? {
               name: waypoint.name!,
               namespace: waypointNamespace,
-              gatewayClassName: use.gatewayClassName,
             }
           : undefined,
     });
@@ -246,7 +245,6 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
     waypointNamespace,
     resource.cluster,
     use?.state,
-    use?.state === 'serves' ? use.gatewayClassName : undefined,
   ]);
 
   const total = matched.vs.length + matched.dr.length + matched.se.length + matched.ap.length;
@@ -326,6 +324,12 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
                 {use?.state === 'bypassed' && (
                   <Typography variant="caption" color="warning.main">
                     not in the path: {use.reason}, so its policies do not apply here
+                  </Typography>
+                )}
+                {use?.state === 'not-waypoint' && (
+                  <Typography variant="caption" color="warning.main">
+                    not run as a waypoint: {use.reason}, so policies that target this Service are
+                    not enforced through it
                   </Typography>
                 )}
               </Box>

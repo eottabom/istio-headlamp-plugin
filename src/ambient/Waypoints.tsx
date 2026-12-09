@@ -6,10 +6,10 @@ import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { isIncomplete } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
-import { USE_WAYPOINT, WAYPOINT_FOR } from '../lib/labels';
+import { USE_WAYPOINT, WAYPOINT_GATEWAY_CLASS } from '../lib/labels';
 import { waypointCoverage, waypointKey } from '../lib/mesh';
 import { useMeshConfig } from '../lib/meshConfig';
-import { waypointsEmptyText } from '../lib/overviewParse';
+import { waypointListState, waypointsEmptyText } from '../lib/overviewParse';
 import { meshRoot } from '../lib/policyScope';
 import {
   LIMITED_BY_SETTINGS,
@@ -19,6 +19,8 @@ import {
   requestOf,
 } from '../lib/readScope';
 import { useCoveredList, useReadScope } from '../lib/useReadScope';
+import { useWaypoints } from '../lib/useWaypoints';
+import { gatewayLabel, waypointHandlesText } from '../lib/waypointClass';
 import {
   policiesForWaypoint,
   RootContext,
@@ -95,13 +97,13 @@ function PolicyCoverage({
       {attached.map(({ policy, viaClass }) => (
         <Mono key={policy.metadata.uid}>
           {name(policy)} ({policy.action}
-          {viaClass ? ', via GatewayClass' : ''})
+          {viaClass ? `, via GatewayClass ${WAYPOINT_GATEWAY_CLASS}` : ''})
         </Mono>
       ))}
       {unconfirmed.map(policy => (
         <Mono key={policy.metadata.uid}>
-          {name(policy)} ({policy.action}, via GatewayClass, if {policy.metadata.namespace} is the
-          mesh root)
+          {name(policy)} ({policy.action}, via GatewayClass {WAYPOINT_GATEWAY_CLASS}, if{' '}
+          {policy.metadata.namespace} is the mesh root)
         </Mono>
       ))}
       {unconfirmed.length > 0 && (
@@ -123,14 +125,15 @@ function PolicyCoverage({
  */
 export function WaypointsPage() {
   const status = useMeshStatus();
+  const { gateways, ambientEnabled, ztunnelUnknown, loading, gatewayListBySettings } = status;
   const {
     waypoints,
-    ambientEnabled,
-    ztunnelUnknown,
-    loading,
-    gatewayListState,
-    gatewayListBySettings,
-  } = status;
+    undecided,
+    classesFor,
+    loadingFor,
+    loading: classesLoading,
+  } = useWaypoints(gateways);
+  const gatewayListState = waypointListState(status.gatewayListState, classesLoading);
   const ns = useCoveredList(K8s.ResourceClasses.Namespace);
   const svc = useCoveredList(K8s.ResourceClasses.Service);
   const { query: apQuery } = useCoveredList(AuthorizationPolicy);
@@ -195,7 +198,6 @@ export function WaypointsPage() {
         {
           name: w.metadata.name,
           namespace: w.metadata.namespace,
-          gatewayClassName: w.jsonData?.spec?.gatewayClassName,
           cluster: w.cluster,
         },
         root
@@ -213,8 +215,7 @@ export function WaypointsPage() {
 
   // Same-named waypoints in several selected clusters are told apart by cluster.
   const multiCluster = new Set(waypoints.map(w => w.cluster)).size > 1;
-  const label = (w: (typeof waypoints)[number]) =>
-    `${multiCluster ? `${w.cluster}: ` : ''}${w.metadata.namespace}/${w.metadata.name}`;
+  const label = (w: (typeof waypoints)[number]) => gatewayLabel(w, multiCluster);
 
   // Only a waypoint whose enrolments could all be read can be called orphaned.
   const orphaned =
@@ -241,7 +242,11 @@ export function WaypointsPage() {
 
       <WaypointSection
         waypoints={waypoints}
-        state={gatewayListState}
+        undecided={undecided}
+        classesFor={classesFor}
+        classesLoadingFor={loadingFor}
+        classesLoading={classesLoading}
+        state={status.gatewayListState}
         bySettings={gatewayListBySettings}
       />
 
@@ -251,7 +256,7 @@ export function WaypointsPage() {
         </Typography>
         <SpecTable
           items={rows}
-          emptyText={waypointsEmptyText(gatewayListState, gatewayListBySettings)}
+          emptyText={waypointsEmptyText(gatewayListState, gatewayListBySettings, undecided.length)}
           columns={[
             {
               label: 'Waypoint',
@@ -270,7 +275,11 @@ export function WaypointsPage() {
             },
             {
               label: 'Handles',
-              render: r => <Mono>{r.waypoint.metadata.labels?.[WAYPOINT_FOR] ?? 'service'}</Mono>,
+              render: r => (
+                <Mono>
+                  {waypointHandlesText(r.waypoint, classesFor(r.waypoint), loadingFor(r.waypoint))}
+                </Mono>
+              ),
             },
             {
               label: 'Namespaces enrolled',

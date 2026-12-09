@@ -9,6 +9,7 @@ import { useMeshConfig } from './meshConfig';
 import { labelSelector, NO_POD_SELECTOR } from './policyScope';
 import { namespaceListed } from './readScope';
 import { useCoveredList, useReadScope } from './useReadScope';
+import { splitBindings } from './waypointClass';
 
 export type { L7Coverage, L7Inputs, L7Subject } from './l7decision';
 export { resolveL7Coverage } from './l7decision';
@@ -24,7 +25,6 @@ export function useL7Coverage(policy: L7Subject) {
   const {
     ambientEnabled,
     ztunnelUnknown,
-    waypoints,
     gateways,
     gatewayUnknown,
     gatewayLoading,
@@ -79,20 +79,24 @@ export function useL7Coverage(policy: L7Subject) {
     namespace: policy.metadata.namespace,
   });
   const [services] = serviceQuery;
-  // A GatewayClass may set the traffic a waypoint handles and bind its inbound
-  // traffic to another listener; only a Service target reaches a waypoint so.
-  const targetsServices = (policy.targetRefs ?? []).some(t => (t.kind ?? 'Service') === 'Service');
+  // A GatewayClass says which Gateways are waypoints, the traffic a waypoint
+  // handles and the listener it admits Services by; only a targetRef reaches
+  // a Gateway so.
+  const targetsGateways = (policy.targetRefs ?? []).length > 0;
   const { query: classQuery, list: classList } = useCoveredList(K8s.ResourceClasses.GatewayClass, {
     ...inCluster,
-    ...(targetsServices ? {} : { fieldSelector: NO_OBJECT }),
+    ...(targetsGateways ? {} : { fieldSelector: NO_OBJECT }),
   });
+  const gatewayClasses = classList.state === 'complete' ? classQuery.items : null;
+  // One cluster here: the policy's own.
+  const { waypoints, undecided, why } = splitBindings(gateways, gatewayClasses as any);
   // A selector policy is enforced by whichever data plane its namespace uses.
   const injectors = useSidecarInjectors(policy.cluster);
   const limit = useReadScope().limitFor(policy.cluster);
 
   return resolveL7Coverage(policy, {
     trustDomainSupport: istiodTrustDomainSupport(meshStatus),
-    gatewayClasses: classList.state === 'complete' ? classQuery.items : null,
+    gatewayClasses,
     ambientEnabled,
     ambientUnknown: ztunnelUnknown,
     ambientUnknownReasons: dataPlaneUnknownReasonText(meshStatus),
@@ -112,6 +116,8 @@ export function useL7Coverage(policy: L7Subject) {
       (istiodListState === 'loading' && trustDomainConditionPaths(policy.spec?.rules).length > 0) ||
       (rootSelector && podState === 'loading'),
     waypoints,
+    undecidedWaypoints: undecided,
+    notWaypointWhy: why,
     gateways,
     gatewayUnknown,
     gatewayLoading,

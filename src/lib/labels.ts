@@ -21,11 +21,19 @@ export const NO_OBJECT = 'metadata.name=-';
 export const WAYPOINT_INBOUND_BINDING = 'ambient.istio.io/waypoint-inbound-binding';
 
 export const WAYPOINT_GATEWAY_CLASS = 'istio-waypoint';
+/**
+ * The controller istiod deploys a GatewayClass's Gateways as waypoints for, and
+ * the `gateway.istio.io/managed` value it puts on their Pods
+ * (pkg/config/constants/constants.go).
+ */
+export const WAYPOINT_CONTROLLER = 'istio.io/mesh-controller';
+export const WAYPOINT_CONTROLLER_LABEL = 'istio.io-mesh-controller';
+/** The controller of Istio's ambient east-west gateways, deployed from the waypoint template too. */
+export const EASTWEST_CONTROLLER = 'istio.io/eastwest-controller';
 
 export const PART_OF = 'app.kubernetes.io/part-of';
 export const APP_NAME = 'app.kubernetes.io/name';
 export const GATEWAY_MANAGED = 'gateway.istio.io/managed';
-export const GATEWAY_CLASS_NAME = 'gateway.networking.k8s.io/gateway-class-name';
 
 export const PROXY_CONTAINER = 'istio-proxy';
 export const ISTIO_SYSTEM_NAMESPACE = 'istio-system';

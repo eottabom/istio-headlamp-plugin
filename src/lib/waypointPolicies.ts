@@ -9,10 +9,10 @@
  * istio/istio pilot/pkg/model/policyattachment.go:
  *  - a Gateway ref attaches to the waypoint of that name, and only from the
  *    waypoint's own namespace;
- *  - a GatewayClass ref attaches to every waypoint of the class, and only from
- *    the mesh root namespace. istiod checks the class name `istio-waypoint`,
- *    the class of every waypoint the plugin lists; it ignores the ref's
- *    namespace, which the CRD keeps empty.
+ *  - a GatewayClass ref named `istio-waypoint` attaches to every waypoint,
+ *    whatever its own class, and only from the mesh root namespace; istiod
+ *    ignores the ref's namespace, which the CRD keeps empty.
+ * Callers pass only Gateways istiod runs as waypoints (`isWaypointGateway`).
  */
 import type { IstiodWhere } from './controlPlaneParse';
 import { WAYPOINT_GATEWAY_CLASS } from './labels';
@@ -31,7 +31,6 @@ export interface TargetRefLike {
 export interface WaypointTarget {
   name: string;
   namespace: string;
-  gatewayClassName?: string;
   cluster?: string;
 }
 
@@ -58,11 +57,9 @@ export function waypointRefMatch(
       : undefined;
   }
   if (ref.kind === 'GatewayClass') {
-    // istiod compares the ref with the waypoint class name, not with the
-    // Gateway's own class, and only for a proxy it runs as a waypoint.
-    return waypoint.gatewayClassName === WAYPOINT_GATEWAY_CLASS &&
-      ref.name === WAYPOINT_GATEWAY_CLASS &&
-      ref.group === GATEWAY_API_GROUP
+    // istiod compares the ref with the name `istio-waypoint`, not with the
+    // Gateway's own class, for any proxy it runs as a waypoint.
+    return ref.name === WAYPOINT_GATEWAY_CLASS && ref.group === GATEWAY_API_GROUP
       ? 'gateway-class'
       : undefined;
   }

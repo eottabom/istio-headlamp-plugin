@@ -24,7 +24,6 @@ import {
   AMBIENT_REDIRECTION,
   APP_NAME,
   DATAPLANE_MODE,
-  GATEWAY_CLASS_NAME,
   GATEWAY_MANAGED,
   PART_OF,
   PROXY_CONTAINER,
@@ -33,8 +32,7 @@ import {
   SIDECAR_INJECTION,
   USE_WAYPOINT,
   USE_WAYPOINT_NAMESPACE,
-  WAYPOINT_FOR,
-  WAYPOINT_GATEWAY_CLASS,
+  WAYPOINT_CONTROLLER_LABEL,
 } from './labels';
 
 export type MeshMode = 'ambient' | 'sidecar' | 'infra' | 'out-of-mesh' | 'unknown';
@@ -533,7 +531,9 @@ export function istioInfraRole(pod: KubeObject | undefined | null): string | und
   const labels = labelsOf(pod) ?? {};
 
   if (labels[GATEWAY_MANAGED]) {
-    return labels[GATEWAY_CLASS_NAME] === WAYPOINT_GATEWAY_CLASS
+    // istiod marks a waypoint's Pods by its controller, whatever the class is
+    // called (fetchWaypointForService, ambient/waypoints.go).
+    return labels[GATEWAY_MANAGED] === WAYPOINT_CONTROLLER_LABEL
       ? 'waypoint proxy'
       : 'Istio gateway proxy';
   }
@@ -555,16 +555,6 @@ export function podMode(pod: KubeObject): string {
   if (proxyContainer(pod)) return 'sidecar';
   if (annotationsOf(pod)?.[AMBIENT_REDIRECTION] === 'enabled') return 'ambient';
   return 'not in the mesh';
-}
-
-/** A waypoint is a Gateway whose class is `istio-waypoint`. */
-export function isWaypoint(gateway: KubeObject | undefined | null): boolean {
-  return (gateway?.jsonData as any)?.spec?.gatewayClassName === WAYPOINT_GATEWAY_CLASS;
-}
-
-/** What a waypoint intercepts: `service` (default), `workload`, `all`, or `none`. */
-export function waypointFor(gateway: KubeObject): string {
-  return (labelsOf(gateway) ?? {})[WAYPOINT_FOR] ?? 'service';
 }
 
 export interface WaypointBinding {

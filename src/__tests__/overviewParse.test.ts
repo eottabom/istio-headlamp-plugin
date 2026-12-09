@@ -11,6 +11,8 @@ import {
   enrolmentNote,
   istiodCountText,
   showEnrolmentCounts,
+  undecidedWaypointsNote,
+  waypointListState,
   WAYPOINTS_UNREADABLE,
   waypointsEmptyText,
   waypointsNote,
@@ -289,5 +291,32 @@ describe('waypointsTitle', () => {
     );
     expect(waypointsTitle(1, 'partial', true)).toBe('Waypoints (1 listed)');
     expect(waypointsNote(1, 'complete', false)).toBeUndefined();
+  });
+});
+
+// A Gateway of a class that could not be read may be a waypoint or not.
+describe('Gateways whose GatewayClass could not be read', () => {
+  it('counts only confirmed waypoints and names the others', () => {
+    expect(waypointsTitle(1, 'complete', false, 2)).toBe('Waypoints (1 confirmed)');
+    expect(waypointsTitle(0, 'complete', false, 2)).toBe('Waypoints');
+    expect(waypointsEmptyText('complete', false, 1)).toBe(
+      'Unknown — GatewayClasses are not readable, so waypoints cannot be told from other Gateways.'
+    );
+    expect(undecidedWaypointsNote(['shop/edge'])).toBe(
+      'GatewayClasses are not readable, so whether shop/edge is a waypoint is not known.'
+    );
+    expect(undecidedWaypointsNote([])).toBeUndefined();
+    expect(undecidedWaypointsNote(['a/1', 'a/2', 'a/3', 'a/4', 'a/5', 'a/6', 'a/7'])).toBe(
+      'GatewayClasses are not readable, so whether a/1, a/2, a/3, a/4, a/5 and 2 more are waypoints is not known.'
+    );
+  });
+
+  // The Gateways answered, but the classes that tell waypoints apart have not.
+  it('waits for the GatewayClasses without blaming the Gateways', () => {
+    expect(waypointListState('complete', true)).toBe('loading');
+    expect(waypointListState('unreadable', true)).toBe('unreadable');
+    expect(waypointsNote(1, 'complete', false, true)).toBe(
+      'GatewayClasses are still loading, so more waypoints may be listed.'
+    );
   });
 });

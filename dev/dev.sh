@@ -80,7 +80,7 @@ case "${1:-}" in
     # The extra samples label namespaces of their own; never relabel one by
     # such a name that something else created. One read each: empty means not
     # found, and any other failure stops here rather than counting as absent.
-    for own in e2e-dual-dataplane e2e-injector-open e2e-injector-closed; do
+    for own in e2e-dual-dataplane e2e-injector-open e2e-injector-closed e2e-custom-waypoint; do
       found="$(kubectl --context "kind-${CLUSTER}" get namespace "$own" --ignore-not-found \
         -o jsonpath='{.metadata.name}/{.metadata.labels.app\.kubernetes\.io/managed-by}')" || {
         echo "could not read namespace $own; not applying the e2e samples" >&2
@@ -91,6 +91,16 @@ case "${1:-}" in
         exit 1
       fi
     done
+    # Nor take over a GatewayClass of the sample's name: it is cluster-wide.
+    found="$(kubectl --context "kind-${CLUSTER}" get gatewayclass e2e-custom-waypoint --ignore-not-found \
+      -o jsonpath='{.metadata.name}/{.metadata.labels.app\.kubernetes\.io/managed-by}')" || {
+      echo "could not read GatewayClass e2e-custom-waypoint; not applying the e2e samples" >&2
+      exit 1
+    }
+    if [ -n "$found" ] && [ "$found" != "e2e-custom-waypoint/istio-headlamp-plugin-e2e" ]; then
+      echo "GatewayClass e2e-custom-waypoint exists and is not managed by the e2e suite; not changing it" >&2
+      exit 1
+    fi
     # The extra samples' stopped istiod takes the installed istiod's image,
     # so it adds no version of its own.
     image="$(kubectl --context "kind-${CLUSTER}" -n istio-system get deployment istiod \

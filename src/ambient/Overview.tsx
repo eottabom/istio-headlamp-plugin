@@ -17,7 +17,7 @@ import {
 } from '../lib/controlPlaneParse';
 import { useIstioCrds, useMeshStatus } from '../lib/detect';
 import { useSidecarInjectors } from '../lib/injection';
-import { WAYPOINT_FOR } from '../lib/labels';
+import { WAYPOINT_CONTROLLER } from '../lib/labels';
 import { namespaceMeshState, resolveWaypoint } from '../lib/mesh';
 import {
   Coverage,
@@ -30,11 +30,15 @@ import {
   enrolmentNote,
   istiodCountText,
   showEnrolmentCounts,
+  undecidedWaypointsNote,
+  waypointListState,
   waypointsEmptyText,
   waypointsNote,
   waypointsTitle,
 } from '../lib/overviewParse';
 import { useCoveredList } from '../lib/useReadScope';
+import { useWaypoints } from '../lib/useWaypoints';
+import { ClassesFor, gatewayLabel, waypointHandlesText } from '../lib/waypointClass';
 
 /**
  * Mesh Overview: the page that answers "what kind of mesh is this, and is it healthy"
@@ -42,6 +46,7 @@ import { useCoveredList } from '../lib/useReadScope';
  */
 export function MeshOverview() {
   const status = useMeshStatus();
+  const waypoints = useWaypoints(status.gateways);
   const { crds, state: crdState, pending: crdPending } = useIstioCrds();
   const crdCoverage: Coverage = { state: crdState, pending: crdPending };
   const { query: nsQuery, list: nsList } = useCoveredList(K8s.ResourceClasses.Namespace);
@@ -289,7 +294,11 @@ export function MeshOverview() {
       </SectionBox>
 
       <WaypointSection
-        waypoints={status.waypoints}
+        waypoints={waypoints.waypoints}
+        undecided={waypoints.undecided}
+        classesFor={waypoints.classesFor}
+        classesLoadingFor={waypoints.loadingFor}
+        classesLoading={waypoints.loading}
         state={status.gatewayListState}
         bySettings={status.gatewayListBySettings}
       />
@@ -315,30 +324,48 @@ export function MeshOverview() {
 
 export function WaypointSection({
   waypoints,
+  undecided,
+  classesFor,
+  classesLoadingFor,
+  classesLoading,
   state,
   bySettings = false,
 }: {
   waypoints: any[];
+  /** Gateways that may be waypoints, as their GatewayClasses were not read. */
+  undecided: any[];
+  /** The GatewayClasses read for a Gateway's cluster; null where they were not. */
+  classesFor: ClassesFor;
+  /** A Gateway's own cluster has yet to return its GatewayClasses. */
+  classesLoadingFor: (gateway: any) => boolean;
+  /** Some cluster has yet to return its GatewayClasses. */
+  classesLoading: boolean;
   /** How far the Gateway list can be trusted. */
   state: ListState;
   /** Only the cluster settings cut the Gateway list short. */
   bySettings?: boolean;
 }) {
-  const note = waypointsNote(waypoints.length, state, bySettings);
+  const listState = waypointListState(state, classesLoading);
+  const multiCluster = new Set([...waypoints, ...undecided].map(g => g.cluster)).size > 1;
+  const notes = [
+    waypointsNote(waypoints.length, state, bySettings, classesLoading),
+    undecidedWaypointsNote(undecided.map(g => gatewayLabel(g, multiCluster))),
+  ].filter(Boolean);
   return (
-    <SectionBox title={waypointsTitle(waypoints.length, state, bySettings)}>
+    <SectionBox title={waypointsTitle(waypoints.length, listState, bySettings, undecided.length)}>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-        Waypoints are Gateways of class <Mono>istio-waypoint</Mono>. They provide the L7 features
-        that ztunnel does not: HTTP-level authorization, routing and telemetry.
+        Waypoints are Gateways whose GatewayClass uses the <Mono>{WAYPOINT_CONTROLLER}</Mono>{' '}
+        controller, such as <Mono>istio-waypoint</Mono>. They provide the L7 features that ztunnel
+        does not: HTTP-level authorization, routing and telemetry.
       </Typography>
-      {note && (
-        <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+      {notes.map(note => (
+        <Typography key={note} variant="body2" color="text.secondary" sx={{ mb: 1 }}>
           {note}
         </Typography>
-      )}
+      ))}
       <SpecTable
         items={waypoints}
-        emptyText={waypointsEmptyText(state, bySettings)}
+        emptyText={waypointsEmptyText(listState, bySettings, undecided.length)}
         columns={[
           {
             label: 'Name',
@@ -366,7 +393,7 @@ export function WaypointSection({
           },
           {
             label: 'Handles',
-            render: w => <Mono>{w.metadata.labels?.[WAYPOINT_FOR] ?? 'service (default)'}</Mono>,
+            render: w => <Mono>{waypointHandlesText(w, classesFor(w), classesLoadingFor(w))}</Mono>,
           },
           {
             label: 'Programmed',

@@ -387,11 +387,36 @@ test('the waypoints page lists the shop waypoint', async ({ page }) => {
   await expect(page.getByRole('link', { name: 'shop-waypoint' }).first()).toBeVisible();
 });
 
+// istiod deploys a waypoint by its class's controller, whatever the class is called.
+test('the waypoints page lists a waypoint of a custom GatewayClass', async ({ page }) => {
+  await go(page, '/istio/waypoints');
+  const row = page.getByRole('row').filter({ hasText: 'e2e-custom-waypoint/custom-waypoint' });
+  await expect(row.getByText('e2e-custom-waypoint/catalog')).toBeVisible();
+  await expect(row.getByText('service', { exact: true })).toBeVisible();
+  // A root policy on the istio-waypoint class reaches every waypoint, whatever its class.
+  await expect(
+    row.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass istio-waypoint)')
+  ).toBeVisible();
+});
+
+test('a Service page takes a waypoint of a custom GatewayClass as in the path', async ({
+  page,
+}) => {
+  await go(page, '/services/e2e-custom-waypoint/catalog');
+  const section = istioSection(page);
+  await section.scrollIntoViewIfNeeded();
+  // Listed only once the waypoint is confirmed to serve the Service.
+  await expect(section.getByRole('link', { name: 'istio-system/e2e-gatewayclass' })).toBeVisible();
+  await expect(section.getByRole('link', { name: 'custom-waypoint' })).toBeVisible();
+  await expect(section).not.toContainText('not in the path');
+  await expect(section).not.toContainText('not run as a waypoint');
+});
+
 test("the waypoints page lists root policies on the waypoint's GatewayClass", async ({ page }) => {
   await go(page, '/istio/waypoints');
   const row = page.getByRole('row').filter({ hasText: 'shop/shop-waypoint' });
   await expect(
-    row.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass)')
+    row.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass istio-waypoint)')
   ).toBeVisible();
   // The same target outside the mesh root attaches to no waypoint.
   await expect(row).not.toContainText('e2e-gatewayclass-not-root');
@@ -419,7 +444,7 @@ test('the waypoints page keeps class policies when the root and its istiod are l
   // enrolment cells need every namespace, so they say the settings limit them.
   const policies = row.getByRole('cell').last();
   await expect(
-    policies.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass)')
+    policies.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass istio-waypoint)')
   ).toBeVisible();
   await expect(policies).not.toContainText('may be incomplete');
   await expect(row.getByRole('cell').nth(2)).toContainText(

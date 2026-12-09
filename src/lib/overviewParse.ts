@@ -214,11 +214,17 @@ export function crdEmptyText(coverage: Coverage): string {
 export const WAYPOINTS_UNREADABLE =
   'Unknown — Gateways are not readable, so waypoints cannot be listed.';
 
-/** What an empty waypoint list means, given how far the Gateway list got. */
-export function waypointsEmptyText(state: ListState, bySettings = false): string {
+/**
+ * What an empty waypoint list means, given how far the Gateway list got and
+ * how many Gateways may be waypoints of a GatewayClass that was not read.
+ */
+export function waypointsEmptyText(state: ListState, bySettings = false, undecided = 0): string {
   if (state === 'loading') return 'Loading waypoints…';
   if (isIncomplete(state)) {
     return bySettings ? `Unknown — ${LIMITED_BY_SETTINGS}.` : WAYPOINTS_UNREADABLE;
+  }
+  if (undecided > 0) {
+    return 'Unknown — GatewayClasses are not readable, so waypoints cannot be told from other Gateways.';
   }
   // No claim about what is enforced: sidecars enforce L7 policy with no
   // waypoint at all.
@@ -229,7 +235,15 @@ export function waypointsEmptyText(state: ListState, bySettings = false): string
  * The Waypoints section title. A count is a total only once every scope
  * answered; before, it is what has been listed so far.
  */
-export function waypointsTitle(count: number, state: ListState, bySettings: boolean): string {
+export function waypointsTitle(
+  count: number,
+  state: ListState,
+  bySettings: boolean,
+  undecided = 0
+): string {
+  if (state === 'complete' && undecided > 0) {
+    return count === 0 ? 'Waypoints' : `Waypoints (${count} confirmed)`;
+  }
   if (state === 'complete') return `Waypoints (${count})`;
   if (count === 0) return 'Waypoints';
   if (state === 'loading') return `Waypoints (${count} so far)`;
@@ -240,12 +254,45 @@ export function waypointsTitle(count: number, state: ListState, bySettings: bool
 export function waypointsNote(
   count: number,
   state: ListState,
-  bySettings: boolean
+  bySettings: boolean,
+  /** The Gateways answered, but their GatewayClasses are still loading. */
+  classesLoading = false
 ): string | undefined {
-  if (state === 'complete' || count === 0) return undefined;
+  if (state === 'complete') {
+    return classesLoading && count > 0
+      ? 'GatewayClasses are still loading, so more waypoints may be listed.'
+      : undefined;
+  }
+  if (count === 0) return undefined;
   if (state === 'loading')
     return 'Some Gateways are still loading, so more waypoints may be listed.';
   return bySettings
     ? 'Cluster settings limit the namespaces listed, so more waypoints may exist.'
     : 'Some Gateways are not readable, so more waypoints may exist.';
+}
+
+/**
+ * The line naming Gateways that may be waypoints, as their GatewayClasses could
+ * not be read, else undefined.
+ */
+export function undecidedWaypointsNote(names: string[]): string | undefined {
+  if (names.length === 0) return undefined;
+  const shown =
+    names.length > UNDECIDED_SHOWN
+      ? `${names.slice(0, UNDECIDED_SHOWN).join(', ')} and ${names.length - UNDECIDED_SHOWN} more`
+      : names.join(', ');
+  return `GatewayClasses are not readable, so whether ${shown} ${
+    names.length === 1 ? 'is a waypoint' : 'are waypoints'
+  } is not known.`;
+}
+
+const UNDECIDED_SHOWN = 5;
+
+/**
+ * The Waypoints list state: the Gateway list's, but loading while the
+ * GatewayClasses that tell waypoints apart are, unless the Gateways already
+ * came back short.
+ */
+export function waypointListState(gateways: ListState, classesLoading: boolean): ListState {
+  return !isIncomplete(gateways) && classesLoading ? 'loading' : gateways;
 }

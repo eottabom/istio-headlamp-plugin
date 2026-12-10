@@ -20,13 +20,13 @@ const chip = (state: MeshState) => {
 
 describe('MeshBadge', () => {
   it('shows a pending pod as a warning "Ambient pending"', () => {
-    const el = chip({ mode: 'out-of-mesh', reason: 'r', ambientCapture: 'pending' });
+    const el = chip({ mode: 'out-of-mesh', reason: 'r', note: 'ambient-pending' });
     expect(screen.getByText('Ambient pending')).toBeTruthy();
     expect(el.className).toContain('MuiChip-colorWarning');
   });
 
   it('warns for a pod not captured, and not for a captured one', () => {
-    expect(chip({ mode: 'out-of-mesh', reason: 'r', ambientCapture: 'none' }).className).toContain(
+    expect(chip({ mode: 'out-of-mesh', reason: 'r', note: 'not-captured' }).className).toContain(
       'MuiChip-colorWarning'
     );
     expect(chip({ mode: 'ambient', reason: 'r' }).className).not.toContain('MuiChip-colorWarning');
@@ -34,8 +34,8 @@ describe('MeshBadge', () => {
 
   it('shows a pod starting or finished in a plain colour', () => {
     for (const [state, label] of [
-      [{ mode: 'unknown', reason: 'r', notStarted: true }, 'Not started'],
-      [{ mode: 'out-of-mesh', reason: 'r', finished: true }, 'Finished'],
+      [{ mode: 'unknown', reason: 'r', note: 'not-started' }, 'Not started'],
+      [{ mode: 'out-of-mesh', reason: 'r', note: 'finished' }, 'Finished'],
     ] as const) {
       const el = chip(state as MeshState);
       expect(el.textContent).toBe(label);

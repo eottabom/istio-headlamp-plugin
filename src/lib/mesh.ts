@@ -41,32 +41,35 @@ import type { ZtunnelPresence } from './ztunnelPresence';
 
 export type MeshMode = 'ambient' | 'sidecar' | 'infra' | 'out-of-mesh' | 'unknown';
 
+/**
+ * What the badge says beside the mode, at most one per state:
+ * - `ambient-pending`: istio-cni redirected the pod to ztunnel but no ztunnel
+ *   has accepted it yet, so its connections fail.
+ * - `not-captured`: the pod is meant for ambient but istio-cni has not marked
+ *   it, so ztunnel does not capture it. On a workload, also a mix of pending
+ *   and unmarked pods.
+ * - `no-ztunnel`: istio-cni redirected the pod to ztunnel, but no ztunnel
+ *   DaemonSet was found in the cluster or it reports no ready Pod; removing
+ *   ztunnel leaves the redirection in place.
+ * - `not-started`: the pod is still waiting for its IP, so no data plane has
+ *   taken it and istio-cni has had no chance to mark it. On a workload, every
+ *   pod is.
+ * - `finished`: the pod has finished and no longer runs.
+ */
+export type MeshNote =
+  | 'ambient-pending'
+  | 'not-captured'
+  | 'no-ztunnel'
+  | 'not-started'
+  | 'finished';
+
 export interface MeshState {
   mode: MeshMode;
   /** Short human-readable reason, shown in tooltips. */
   reason: string;
   /** Istio revision, when the namespace or workload pins one. */
   revision?: string;
-  /**
-   * The pod is meant for ambient but ztunnel does not handle it: istio-cni
-   * redirected it and it is `pending` a ztunnel (its connections fail), or
-   * istio-cni has not marked it. On a workload, `none` also stands for a mix
-   * of the two.
-   */
-  ambientCapture?: 'pending' | 'none';
-  /**
-   * The pod is still waiting for its IP: no data plane has taken it yet, and
-   * istio-cni has had no chance to mark it. On a workload, every pod is.
-   */
-  notStarted?: boolean;
-  /** The pod has finished and no longer runs. */
-  finished?: boolean;
-  /**
-   * istio-cni redirected the pod to ztunnel, but no ztunnel DaemonSet was
-   * found in the cluster, or none of its Pods is ready: removing ztunnel
-   * leaves the pod's redirection in place, so its connections fail.
-   */
-  ztunnelMissing?: boolean;
+  note?: MeshNote;
   /** `2/3` when only some of a workload's pods are in this mode. */
   share?: string;
   /**
@@ -491,7 +494,7 @@ function ambientByMark(
       if (ztunnel === 'missing' || ztunnel === 'not-ready') {
         return {
           mode: 'ambient',
-          ztunnelMissing: true,
+          note: 'no-ztunnel',
           reason: `${start}istio-cni redirected this pod to ztunnel (${AMBIENT_REDIRECTION}=enabled), but ${
             ztunnel === 'missing'
               ? 'no ztunnel DaemonSet was found in the cluster'
@@ -515,7 +518,7 @@ function ambientByMark(
     case 'pending':
       return {
         mode: 'out-of-mesh',
-        ambientCapture: 'pending',
+        note: 'ambient-pending',
         reason: `${start}istio-cni redirected this pod to ztunnel, but no ztunnel has accepted it yet (${AMBIENT_REDIRECTION}=pending), so ${
           podNotStarted(pod) ? 'it cannot start' : 'its connections fail'
         } until one does (is ztunnel running on its node?)${tail}`,
@@ -524,13 +527,13 @@ function ambientByMark(
       if (podNotStarted(pod)) {
         return {
           mode: 'unknown',
-          notStarted: true,
+          note: 'not-started',
           reason: `${start}this pod has not started yet; istio-cni marks it once its network is set up, if istio-cni runs on its node${tail}`,
         };
       }
       return {
         mode: 'out-of-mesh',
-        ambientCapture: 'none',
+        note: 'not-captured',
         reason: `${asked ? `${asked}, but ` : ''}${
           // Istio 1.21 and earlier took this value, set by users, as an opt-out
           // (pkg/config/constants); later istio-cni replaces it on capture.
@@ -570,8 +573,8 @@ export function podMeshState(
   const state = podMeshStateOf(pod, namespace, injectors, ztunnel);
   // A pod out of the mesh that has not started is named so, as the Traffic
   // Map does; the reason still says why it stays out.
-  return pod && state.mode === 'out-of-mesh' && !state.ambientCapture && podNotStarted(pod)
-    ? { ...state, notStarted: true }
+  return pod && state.mode === 'out-of-mesh' && !state.note && podNotStarted(pod)
+    ? { ...state, note: 'not-started' }
     : state;
 }
 
@@ -593,7 +596,7 @@ function podMeshStateOf(
   if (podFinished(pod)) {
     return {
       mode: 'out-of-mesh',
-      finished: true,
+      note: 'finished',
       reason: 'this pod has finished and no longer runs',
     };
   }
@@ -724,30 +727,29 @@ function podMeshStateOf(
   return { mode: 'out-of-mesh', reason: nsState.reason };
 }
 
+/** Each note's label in place of the mode's, and how it colours the badge. */
+const NOTE_BADGE: Record<MeshNote, { label?: string; tone: 'warning' | 'plain' }> = {
+  'ambient-pending': { label: 'Ambient pending', tone: 'warning' },
+  'not-captured': { tone: 'warning' },
+  'no-ztunnel': { label: 'Ambient, no ztunnel', tone: 'warning' },
+  // Starting or finished is a normal state, not an unknown one.
+  'not-started': { label: 'Not started', tone: 'plain' },
+  finished: { label: 'Finished', tone: 'plain' },
+};
+
 /**
- * What a mesh badge says: its label, from the mode's own one, and whether it
- * warns (new pods rejected, a pod not captured by ztunnel as asked, or one
- * redirected to a ztunnel that is missing or has no ready Pod).
+ * What a mesh badge says: its label, from the mode's own one, and its tone:
+ * `warning` when new pods are rejected or the note warns, `plain` for a pod
+ * starting or finished, else the mode's own colour.
  */
 export function meshBadgeText(
   state: MeshState,
   modeLabel: string
-): { label: string; warning: boolean } {
-  const label = state.share
-    ? `${modeLabel} ${state.share}`
-    : state.ambientCapture === 'pending'
-    ? 'Ambient pending'
-    : state.ztunnelMissing
-    ? 'Ambient, no ztunnel'
-    : state.notStarted
-    ? 'Not started'
-    : state.finished
-    ? 'Finished'
-    : modeLabel;
-  return {
-    label,
-    warning: !!(state.injectorStopped || state.ambientCapture || state.ztunnelMissing),
-  };
+): { label: string; tone: 'warning' | 'plain' | 'mode' } {
+  const note = state.note ? NOTE_BADGE[state.note] : undefined;
+  const label = state.share ? `${modeLabel} ${state.share}` : note?.label ?? modeLabel;
+  const tone = state.injectorStopped ? 'warning' : note?.tone ?? 'mode';
+  return { label, tone };
 }
 
 /**
@@ -936,13 +938,16 @@ export function workloadPods(workload: KubeObject, pods: KubeObject[]): KubeObje
 // When a workload's pods disagree, name the mesh mode some of them are in.
 const MODE_ORDER: MeshMode[] = ['sidecar', 'ambient', 'infra', 'out-of-mesh', 'unknown'];
 
-/** A pod's state without the names that hold only for the pod itself. */
-function withoutLifecycle(state: MeshState): MeshState {
+/** A pod's state without its note, which the workload decides for itself. */
+function withoutNote(state: MeshState): MeshState {
   const rest = { ...state };
-  delete rest.notStarted;
-  delete rest.finished;
+  delete rest.note;
   return rest;
 }
+
+/** Notes of a pod not captured by ztunnel as its labels ask. */
+const uncapturedNote = (state: MeshState) =>
+  state.note === 'ambient-pending' || state.note === 'not-captured';
 
 /**
  * Mesh state of a workload, read from its pods rather than its pod template:
@@ -963,8 +968,8 @@ export function workloadMeshState(
   const others = states.filter(s => s.mode !== mode);
   // Any pod not captured as its labels ask makes the badge a warning, a
   // pending one (its connections fail) before an unmarked one.
-  const uncaptured = states.filter(s => s.ambientCapture);
-  const capture = uncaptured.find(s => s.ambientCapture === 'pending') ?? uncaptured[0];
+  const uncaptured = states.filter(uncapturedNote);
+  const capture = uncaptured.find(s => s.note === 'ambient-pending') ?? uncaptured[0];
   const n = states.length;
   const notCaptured = `${uncaptured.length} of ${n} pods ${
     uncaptured.length === 1 ? 'is' : 'are'
@@ -973,7 +978,7 @@ export function workloadMeshState(
   }: ${capture?.reason}`;
   // A missing ztunnel turns the badge yellow whichever pod is the example, so
   // the reason says it first.
-  const stranded = states.filter(s => s.ztunnelMissing).length;
+  const stranded = states.filter(s => s.note === 'no-ztunnel').length;
   const strandedLead = stranded
     ? `${stranded} of ${n} pods ${
         stranded === 1 ? 'is' : 'are'
@@ -984,15 +989,20 @@ export function workloadMeshState(
   if (others.length === 0) {
     if (!capture) {
       if (n === 1) return inMode[0];
-      // The pod's own reason speaks of "this pod", and a lifecycle name holds
+      // The pod's own reason speaks of "this pod", and a lifecycle note holds
       // for the workload only when it holds for every pod.
       const same = states.every(s => s.reason === states[0].reason);
-      const first = withoutLifecycle(inMode[0]);
+      const first = withoutNote(inMode[0]);
+      const lifecycle = inMode[0].note;
+      const note: MeshNote | undefined = stranded
+        ? 'no-ztunnel'
+        : (lifecycle === 'not-started' || lifecycle === 'finished') &&
+          states.every(s => s.note === lifecycle)
+        ? lifecycle
+        : undefined;
       return {
         ...first,
-        ...(states.every(s => s.notStarted) ? { notStarted: true } : {}),
-        ...(states.every(s => s.finished) ? { finished: true } : {}),
-        ...(stranded ? { ztunnelMissing: true } : {}),
+        ...(note ? { note } : {}),
         reason: same
           ? `all ${n} pods: ${first.reason}`
           : `${strandedLead}for example: ${first.reason}`,
@@ -1001,20 +1011,21 @@ export function workloadMeshState(
     if (n === 1) return capture;
     return {
       ...capture,
-      // "Ambient pending" only when every pod is pending.
-      ambientCapture: states.every(s => s.ambientCapture === 'pending') ? 'pending' : 'none',
-      ...(stranded ? { ztunnelMissing: true } : {}),
-      reason: `${strandedLead}${notCaptured}`,
+      // "Ambient pending" only when every pod is pending. A stranded pod is
+      // ambient, so it never shares a mode with one not captured.
+      note: states.every(s => s.note === 'ambient-pending') ? 'ambient-pending' : 'not-captured',
+      reason: notCaptured,
     };
   }
   // The pod that made the badge a warning is the example, or is named first.
   const example = capture && others.includes(capture) ? capture : others[0];
   const lead = capture && capture !== example ? `${notCaptured}; ` : '';
-  const first = withoutLifecycle(inMode[0]);
+  const first = withoutNote(inMode[0]);
+  // With a share the label is the mode's, so the note only colours the badge.
+  const note = capture?.note ?? (stranded ? 'no-ztunnel' : undefined);
   return {
     ...first,
-    ...(capture ? { ambientCapture: capture.ambientCapture } : {}),
-    ...(stranded ? { ztunnelMissing: true } : {}),
+    ...(note ? { note } : {}),
     share: `${inMode.length}/${n}`,
     reason: `${strandedLead}${lead}${others.length} of ${n} pods ${
       others.length === 1 ? 'differs' : 'differ, for example'

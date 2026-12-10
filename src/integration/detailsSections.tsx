@@ -6,7 +6,7 @@ import { useMemo } from 'react';
 import { EnumChip, MeshBadge } from '../components/common/Badges';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { isIncomplete } from '../lib/access';
-import { useMeshStatus, useZtunnelPresence } from '../lib/detect';
+import { useMeshStatus } from '../lib/detect';
 import { hostMatchesService } from '../lib/host';
 import { useSidecarInjectors } from '../lib/injection';
 import {
@@ -30,6 +30,7 @@ import { useMeshConfig } from '../lib/meshConfig';
 import { EffectiveMtls, effectiveMtls, namespaceWidePolicies } from '../lib/peerAuthScope';
 import { LIMITED_BY_SETTINGS, limitedOnlyBySettings, ListCoverage } from '../lib/readScope';
 import { policiesForService, WaypointUse, waypointUse } from '../lib/servicePolicies';
+import { useSharedZtunnelPresence } from '../lib/sharedZtunnelPresence';
 import { useCoveredList } from '../lib/useReadScope';
 import { waypointBinding } from '../lib/waypointClass';
 import type { ZtunnelPresence } from '../lib/ztunnelPresence';
@@ -361,16 +362,14 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
 
 export function PodIstioSection({ resource }: { resource: KubeObject }) {
   // Only a pod istio-cni marked enrolled needs to know whether ztunnel runs.
-  return ambientCaptureOf(resource) === 'enabled' ? (
-    <EnrolledPodIstioSection resource={resource} />
-  ) : (
-    <PodIstioDetails resource={resource} />
+  const enrolled = ambientCaptureOf(resource) === 'enabled';
+  const { presence, probe } = useSharedZtunnelPresence(resource.cluster, enrolled);
+  return (
+    <>
+      {probe}
+      <PodIstioDetails resource={resource} ztunnel={enrolled ? presence : undefined} />
+    </>
   );
-}
-
-function EnrolledPodIstioSection({ resource }: { resource: KubeObject }) {
-  const ztunnel = useZtunnelPresence(resource.cluster);
-  return <PodIstioDetails resource={resource} ztunnel={ztunnel} />;
 }
 
 function PodIstioDetails({

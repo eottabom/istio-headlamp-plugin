@@ -6,6 +6,7 @@
 import { render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { meshColumnsProcessor } from '../integration/tableColumns';
+import { resetSharedZtunnelPresence } from '../lib/sharedZtunnelPresence';
 
 const lists = vi.hoisted(() => ({
   Namespace: [] as any[],
@@ -82,6 +83,7 @@ describe('Mesh cells with no ztunnel in the cluster', () => {
     lists.Pod = [];
     lists.ReplicaSet = [];
     ztunnel.mockClear();
+    resetSharedZtunnelPresence();
   });
 
   it('warns on a Pod marked enrolled', () => {

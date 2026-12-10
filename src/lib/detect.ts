@@ -344,7 +344,8 @@ export function useMeshStatus(cluster?: string): MeshStatus {
  * Removing ztunnel leaves a Pod's redirection in place, and its chart can
  * install it in any namespace, so only this badge lists DaemonSets across the
  * cluster to tell that none runs. Every other page keeps the narrower search
- * of {@link useMeshStatus}.
+ * of {@link useMeshStatus}. Components read it through
+ * `useSharedZtunnelPresence`, which runs this once per cluster.
  */
 export function useZtunnelPresence(cluster?: string): ZtunnelPresence {
   const status = useMeshStatus(cluster);

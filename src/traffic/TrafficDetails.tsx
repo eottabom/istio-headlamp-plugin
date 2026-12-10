@@ -25,6 +25,7 @@ import { useSelector } from 'react-redux';
 import { Link as RouterLink, useHistory } from 'react-router-dom';
 import { selectorText } from '../lib/injectionParse';
 import { podMode } from '../lib/mesh';
+import { podFinished } from '../lib/podPhase';
 import { readFailure } from '../lib/prometheusParse';
 import {
   EdgeKind,
@@ -211,8 +212,6 @@ function PeerTable(props: {
   );
 }
 
-const ENDED = new Set(['Succeeded', 'Failed']);
-
 /** The running pods of a workload and how they are in the mesh, e.g. `2, ambient`. */
 function Pods({ workload }: { workload: any }) {
   const { query, list } = useCoveredList(K8s.ResourceClasses.Pod, {
@@ -223,7 +222,7 @@ function Pods({ workload }: { workload: any }) {
   if (list.state === 'unreadable') return <>Not readable</>;
   if (list.state === 'loading' || !all) return <>…</>;
   // Pods that ended, such as evicted ones, are kept by Kubernetes but do not run.
-  const pods = all.filter((p: any) => !ENDED.has(p.jsonData?.status?.phase));
+  const pods = all.filter((p: any) => !podFinished(p));
   const modes = [...new Set(pods.map((p: any) => podMode(p)))];
   return (
     <>

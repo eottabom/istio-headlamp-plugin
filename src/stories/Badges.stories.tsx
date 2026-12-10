@@ -33,6 +33,21 @@ export const AllMeshStates: StoryObj<typeof MeshBadge> = {
       <MeshBadge state={state('sidecar', 'pod has an istio-proxy container')} />
       <MeshBadge state={state('infra', 'Istio ztunnel, part of the Istio data plane')} />
       <MeshBadge state={state('out-of-mesh', 'no Istio namespace labels')} />
+      <MeshBadge
+        state={{
+          ...state(
+            'out-of-mesh',
+            'istio-cni redirected this pod to ztunnel, but no ztunnel has accepted it yet'
+          ),
+          ambientCapture: 'pending',
+        }}
+      />
+      <MeshBadge
+        state={{
+          ...state('out-of-mesh', 'istio-cni has not marked this pod enrolled in ambient'),
+          ambientCapture: 'none',
+        }}
+      />
       <MeshBadge state={state('unknown', 'pod not loaded')} />
     </Stack>
   ),

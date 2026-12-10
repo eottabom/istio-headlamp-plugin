@@ -20,6 +20,7 @@ import { isIstioCrdGroup } from './detectParse';
 import { ISTIO_SYSTEM_NAMESPACE } from './labels';
 import { hiddenNamespaces, limitedOnlyBySettings } from './readScope';
 import { useCoveredList, useReadScope } from './useReadScope';
+import { ZtunnelPresence, ztunnelPresence, ztunnelsFound } from './ztunnelPresence';
 
 const CRD = K8s.ResourceClasses.CustomResourceDefinition;
 const Deployment = K8s.ResourceClasses.Deployment;
@@ -336,4 +337,26 @@ export function useMeshStatus(cluster?: string): MeshStatus {
     istiodListState,
     hiddenKey,
   ]);
+}
+
+/**
+ * Whether a ztunnel runs in the cluster, as the Pod Mesh badge needs it.
+ * Removing ztunnel leaves a Pod's redirection in place, and its chart can
+ * install it in any namespace, so only this badge lists DaemonSets across the
+ * cluster to tell that none runs. Every other page keeps the narrower search
+ * of {@link useMeshStatus}.
+ */
+export function useZtunnelPresence(cluster?: string): ZtunnelPresence {
+  const status = useMeshStatus(cluster);
+  const { query, list } = useCoveredList(DaemonSet, cluster ? { cluster } : undefined);
+  const [all] = query;
+  return useMemo(
+    () =>
+      ztunnelPresence({
+        found: ztunnelsFound(status.ztunnel as any, all as any, list.state === 'complete'),
+        clusterWide: list.state,
+        loading: status.dataPlaneLoading,
+      }),
+    [status.ztunnel, status.dataPlaneLoading, all, list.state]
+  );
 }

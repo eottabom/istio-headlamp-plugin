@@ -3,7 +3,7 @@ import { Router } from '@kinvolk/headlamp-plugin/lib';
 import { Box, Chip, Link as MuiLink, Tooltip, Typography } from '@mui/material';
 import { ReactNode } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
-import { MeshMode, MeshState } from '../../lib/mesh';
+import { meshBadgeText, MeshMode, MeshState } from '../../lib/mesh';
 import {
   AppliesToScope,
   appliesToScope,
@@ -27,15 +27,18 @@ const MESH_STYLE: Record<
 /** Compact indicator of how a workload or namespace participates in the mesh. */
 export function MeshBadge({ state }: { state: MeshState }) {
   const style = MESH_STYLE[state.mode];
+  const { label, warning } = meshBadgeText(state, style.label);
   return (
     <Tooltip title={state.reason}>
       <Chip
         size="small"
-        // Still sidecar, but new pods are rejected: the reason says why.
-        color={state.injectorStopped ? 'warning' : style.color}
+        // Still sidecar, but new pods are rejected; not captured by ztunnel as
+        // asked; or redirected to a missing ztunnel: the reason says why.
+        // A pod starting or finished is a normal state, not an unknown one.
+        color={warning ? 'warning' : state.notStarted || state.finished ? 'default' : style.color}
         variant={state.mode === 'out-of-mesh' || state.mode === 'infra' ? 'outlined' : 'filled'}
         icon={<Icon icon={style.icon} width={16} />}
-        label={state.share ? `${style.label} ${state.share}` : style.label}
+        label={label}
       />
     </Tooltip>
   );

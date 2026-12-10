@@ -25,7 +25,7 @@ import { useL7Coverage } from '../../lib/l7coverage';
 import { istiodTrustDomainSupport } from '../../lib/l7decision';
 import { DRY_RUN_ANNOTATION, isDryRun } from '../../lib/l7decision';
 import { ambientPodsNote, enforcementLabel, sidecarSummary } from '../../lib/l7label';
-import { WAYPOINT_FOR } from '../../lib/labels';
+import { AMBIENT_REDIRECTION, WAYPOINT_FOR } from '../../lib/labels';
 import { useMeshConfig } from '../../lib/meshConfig';
 import {
   peerAuthenticationScope,
@@ -185,6 +185,7 @@ function EnforcementChip({ policy }: { policy: AuthorizationPolicy }) {
 
 function L7Check({ policy }: { policy: AuthorizationPolicy }) {
   const coverage = useL7Coverage(policy);
+  const podsUnread = coverage.podsUnread;
 
   if (coverage.state === 'l4') return null;
 
@@ -206,7 +207,11 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
     return (
       <ConfigWarning
         severity={coverage.ambientPods || !enforced ? 'warning' : 'info'}
-        title="Mesh-wide selector: observed data planes"
+        title={
+          coverage.scope === 'mesh'
+            ? 'Mesh-wide selector: observed data planes'
+            : 'Matching Pods: observed data planes'
+        }
       >
         <Typography variant="body2">
           {!enforced
@@ -216,17 +221,37 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
             : `The currently matching Pods include ${coverage.envoyPods} with Envoy${
                 coverage.ambientPods > 0 ? ` and ${coverage.ambientPods} in ambient mode` : ''
               }. Envoy enforces this policy's L7 rules on its Pods.`}
+          {coverage.startingPods
+            ? ` ${coverage.startingPods} more ${
+                coverage.startingPods === 1 ? 'has' : 'have'
+              } not started yet and ${
+                coverage.startingPods === 1 ? 'joins' : 'join'
+              } ambient once istio-cni marks ${coverage.startingPods === 1 ? 'it' : 'them'}.`
+            : ''}
         </Typography>
+        {coverage.unenrolledPods ? (
+          <Typography variant="body2" sx={{ mt: 1 }}>
+            {coverage.unenrolledPods === 1
+              ? '1 matching Pod is meant for ambient but not (fully) captured by ztunnel'
+              : `${coverage.unenrolledPods} matching Pods are meant for ambient but not (fully) captured by ztunnel`}{' '}
+            (<Mono>{AMBIENT_REDIRECTION}</Mono> is not enabled), so whether this policy reaches{' '}
+            {coverage.unenrolledPods === 1 ? 'it' : 'them'} is open.
+          </Typography>
+        ) : null}
         {coverage.outsidePods > 0 && (
           <Typography variant="body2" sx={{ mt: 1 }}>
-            {coverage.outsidePods} matching Pods are outside the mesh, so this policy does not reach
-            them.
+            {coverage.outsidePods === 1
+              ? '1 matching Pod is outside the mesh, so this policy does not reach it.'
+              : `${coverage.outsidePods} matching Pods are outside the mesh, so this policy does not reach them.`}
           </Typography>
         )}
         {coverage.skippedPods > 0 && (
           <Typography variant="body2" sx={{ mt: 1 }}>
-            {coverage.skippedPods} matching Pods are Istio components that do not take selector
-            policies: waypoints need a targetRef, and ztunnel, istiod and CNI are not workloads.
+            {coverage.skippedPods === 1
+              ? '1 matching Pod is an Istio component that does not take'
+              : `${coverage.skippedPods} matching Pods are Istio components that do not take`}{' '}
+            selector or namespace-wide policies: waypoints need a targetRef, and ztunnel, istiod and
+            CNI are not workloads.
           </Typography>
         )}
         {coverage.ambientCoverage && (
@@ -279,12 +304,12 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
         </Typography>
         {coverage.ambientPods && (
           <Typography variant="body2" sx={{ mt: 1 }}>
-            {ambientPodsNote(coverage.action, coverage.ambientUnconfirmed)}
+            {ambientPodsNote(coverage.action, coverage.ambientUnconfirmed, coverage.ambientFrom)}
           </Typography>
         )}
         {coverage.scope !== 'mesh' && (
           <Typography variant="body2" sx={{ mt: 1 }}>
-            {namespaceBasis}
+            {podsUnread ? podsUnreadBasis : namespaceBasis}
           </Typography>
         )}
       </ConfigWarning>
@@ -420,7 +445,7 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
   const basis =
     coverage.scope === 'mesh' ? null : (
       <Typography variant="body2" sx={{ mt: 1 }}>
-        {namespaceBasis}
+        {coverage.scope === 'pods' ? podsBasis : podsUnread ? podsUnreadBasis : namespaceBasis}
       </Typography>
     );
 
@@ -548,6 +573,14 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
  */
 const namespaceBasis =
   'This is judged from the namespace labels. A pod that opts out of sidecar injection, or joins or leaves ambient mode with its own istio.io/dataplane-mode label, is enforced differently.';
+
+/** The Pods could not be listed, so the namespace labels are all the verdict has. */
+const podsUnreadBasis =
+  'This is judged from the namespace labels alone: the matching Pods could not be listed, so whether each of them opted out of sidecar injection, or joined or left ambient mode on its own, could not be checked.';
+
+/** The verdict reads the Pods that match now, which disagree with their namespace. */
+const podsBasis =
+  'This is judged from the Pods visible now, which disagree with their namespace labels; new matching Pods may use a different data plane.';
 
 function RulesSection({ rules, action }: { rules?: AuthorizationRule[]; action: string }) {
   if (!rules || rules.length === 0) {

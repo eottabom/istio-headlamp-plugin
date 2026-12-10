@@ -48,6 +48,10 @@
         {
           "selector": "MemberExpression[property.name=/^(use(Api)?List|apiList)$/], MemberExpression[property.value=/^(use(Api)?List|apiList)$/], ObjectPattern > Property[key.name=/^(use(Api)?List|apiList)$/], ObjectPattern > Property[key.value=/^(use(Api)?List|apiList)$/]",
           "message": "List with useCoveredList (src/lib/useReadScope.ts): it returns the result with how far it can be trusted, cluster settings included."
+        },
+        {
+          "selector": "MemberExpression[computed=true][property.type='Literal'][object.name=/[qQ]uery$/], MemberExpression[computed=true][property.type='Literal'][object.property.name='query']",
+          "message": "A Headlamp list result is not indexable (query[0] is undefined): destructure it, const [items] = query, or read query.items."
         }
       ]
     },

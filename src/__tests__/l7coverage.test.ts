@@ -5,13 +5,16 @@ import {
   isDryRun,
   istiodTrustDomainSupport,
   L7Inputs,
+  l7PodQuery,
   L7Subject,
+  policyReadsPods,
   resolveL7Coverage,
   waypointAdmits,
   waypointClassOf,
   waypointHandles,
 } from '../lib/l7decision';
 import { enforcementLabel } from '../lib/l7label';
+import { NO_POD_SELECTOR } from '../lib/policyScope';
 import { AuthorizationRule } from '../resources/types';
 import {
   istiodDeployment,
@@ -845,6 +848,7 @@ describe('resolveL7Coverage', () => {
         ...READY,
         ambientEnabled: false,
         namespaces: SIDECAR_NS,
+        pods: [],
       }).state
     ).toBe('sidecar');
   });
@@ -911,6 +915,7 @@ describe('an unread ztunnel', () => {
       ambientEnabled: false,
       ambientUnknown: false,
       namespaces: SIDECAR_NS,
+      pods: [],
     };
     expect(
       resolveL7Coverage(policy({ attachmentKind: 'selector', targetRefs: [] }), absent).state
@@ -1008,11 +1013,18 @@ describe('which data plane enforces a selector policy', () => {
   // The normal state of a cluster moving from sidecars to ambient.
   it('leaves a sidecar namespace to its sidecars even when ztunnel runs', () => {
     expect(
-      resolveL7Coverage(selectorPolicy('DENY', [paths]), { ...READY, namespaces: SIDECAR_NS }).state
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        namespaces: SIDECAR_NS,
+        pods: [],
+      }).state
     ).toBe('sidecar');
     expect(
-      resolveL7Coverage(selectorPolicy('CUSTOM', [paths]), { ...READY, namespaces: SIDECAR_NS })
-        .state
+      resolveL7Coverage(selectorPolicy('CUSTOM', [paths]), {
+        ...READY,
+        namespaces: SIDECAR_NS,
+        pods: [],
+      }).state
     ).toBe('sidecar');
   });
 
@@ -1022,10 +1034,14 @@ describe('which data plane enforces a selector policy', () => {
     ];
     // Its pods without a sidecar are in ambient, where ztunnel applies the policy.
     expect(
-      resolveL7Coverage(selectorPolicy('ALLOW', [paths]), { ...READY, namespaces: both })
+      resolveL7Coverage(selectorPolicy('ALLOW', [paths]), { ...READY, namespaces: both, pods: [] })
     ).toMatchObject({ state: 'sidecar', ambientPods: true });
     expect(
-      resolveL7Coverage(selectorPolicy('ALLOW', [paths]), { ...READY, namespaces: SIDECAR_NS })
+      resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
+        ...READY,
+        namespaces: SIDECAR_NS,
+        pods: [],
+      })
     ).not.toHaveProperty('ambientPods');
   });
 
@@ -1043,6 +1059,7 @@ describe('which data plane enforces a selector policy', () => {
         ambientEnabled: false,
         ambientUnknown: true,
         namespaces: SIDECAR_NS,
+        pods: [],
       }).state
     ).toBe('sidecar');
   });
@@ -1060,6 +1077,7 @@ describe('which data plane enforces a selector policy', () => {
     const result = resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
       ...READY,
       namespaces: [namespace('shop')],
+      pods: [],
     });
     expect(result.state).toBe('unknown');
     expect(result.state === 'unknown' && result.reason).toContain('not in the mesh');
@@ -1067,7 +1085,7 @@ describe('which data plane enforces a selector policy', () => {
 
   // Were it the root, the policy would reach every workload in the mesh.
   it('says a namespace outside the mesh may be the root while the root is open', () => {
-    const outside = { ...READY, ambientEnabled: false, namespaces: [namespace('shop')] };
+    const outside = { ...READY, ambientEnabled: false, namespaces: [namespace('shop')], pods: [] };
     const open = resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
       ...outside,
       rootVerified: false,
@@ -1259,7 +1277,107 @@ describe('selector policy edge cases', () => {
       pods: [selectedPod('reviews', 'shop', { app: 'reviews' }, [], false)],
     });
     expect(result.state).toBe('unknown');
-    expect(result.state === 'unknown' && result.reason).toContain('not marked enrolled');
+    expect(result.state === 'unknown' && result.reason).toContain(
+      '1 not (fully) captured by ztunnel (ambient.istio.io/redirection is not enabled)'
+    );
+    // Nor one still pending a ztunnel.
+    const pendingPod = selectedPod('reviews', 'shop', { app: 'reviews' }, [], false);
+    const held = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [
+        {
+          ...pendingPod,
+          metadata: {
+            ...pendingPod.metadata,
+            annotations: { 'ambient.istio.io/redirection': 'pending' },
+          },
+        },
+      ],
+    });
+    expect(held.state).toBe('unknown');
+    expect(held.state === 'unknown' && held.reason).toContain('1 not (fully) captured by ztunnel');
+  });
+
+  // istio-cni's mark is the Pod's own record, so it counts without the namespace.
+  it('counts a Pod istio-cni captured even when its namespace is not visible', () => {
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      namespaces: [],
+      pods: [selectedPod('reviews', 'shop')],
+    });
+    expect(result.state === 'unknown' && result.reason).not.toContain('unknown data plane');
+    expect(result.state).not.toBe('unknown');
+  });
+
+  // Finished Pods no longer run, and istio-cni released them.
+  it('leaves finished Pods out of a mesh-wide selector', () => {
+    const done = (phase: string) => {
+      const p = selectedPod('job', 'shop', { app: 'reviews' }, [], false);
+      return { ...p, jsonData: { ...p.jsonData, status: { phase } } };
+    };
+    const alone = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [selectedPod('reviews', 'shop')],
+    });
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [selectedPod('reviews', 'shop'), done('Succeeded'), done('Failed')],
+    });
+    expect(result).toEqual(alone);
+    const onlyFinished = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [done('Succeeded'), done('Failed')],
+    });
+    expect(onlyFinished.state === 'unknown' && onlyFinished.reason).toContain(
+      'no Pod visible now that has not finished matches'
+    );
+  });
+
+  // On Istio 1.22 and later `disabled` means only "not captured".
+  it('counts a Pod annotated redirection=disabled as not captured', () => {
+    const p = selectedPod('reviews', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [
+        {
+          ...p,
+          metadata: { ...p.metadata, annotations: { 'ambient.istio.io/redirection': 'disabled' } },
+        },
+      ],
+    });
+    expect(result.state === 'unknown' && result.reason).toContain('1 not (fully) captured');
+  });
+
+  it('counts a Pod that has not started yet apart', () => {
+    const p = selectedPod('reviews', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [{ ...p, jsonData: { ...p.jsonData, status: { phase: 'Pending' } } }],
+    });
+    expect(result.state === 'unknown' && result.reason).toContain('1 not started yet');
+    expect(result.state === 'unknown' && result.reason).not.toContain('unknown data plane');
+  });
+
+  it('words the Pod counts by number', () => {
+    const waiting = selectedPod('ratings', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [
+        selectedPod('reviews', 'shop'),
+        { ...waiting, jsonData: { ...waiting.jsonData, status: { phase: 'Pending' } } },
+      ],
+    });
+    expect(result.state === 'unknown' && result.reason).toContain(
+      '0 use Envoy and 1 is in ambient'
+    );
+    const one = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [
+        selectedPod('reviews', 'shop', { app: 'reviews' }, [{ name: 'istio-proxy' }]),
+        selectedPod('ratings', 'shop', { app: 'reviews' }, [], false),
+      ],
+    });
+    expect(one.state === 'unknown' && one.reason).toContain('1 uses Envoy and 0 are in ambient');
   });
 
   it('does not infer a root selector from a partial Pod list', () => {
@@ -1384,6 +1502,7 @@ describe('selector policy edge cases', () => {
       ...READY,
       ambientEnabled: false,
       namespaces: SIDECAR_NS,
+      pods: [],
       rootVerified: false,
       rootWhy: 'the istiod in istio-ops takes ops-root as the root',
     };
@@ -1402,7 +1521,7 @@ describe('selector policy edge cases', () => {
   // root it would reach every namespace, so that stays said.
   it('keeps the reach open for a sidecar policy while the roots are not known', () => {
     const policy = selectorPolicy('DENY', [paths]);
-    const sidecarOnly = { ...READY, ambientEnabled: false, namespaces: SIDECAR_NS };
+    const sidecarOnly = { ...READY, ambientEnabled: false, namespaces: SIDECAR_NS, pods: [] };
     const why = 'another istiod runs in istio-ops, and its mesh config could not be read';
     expect(
       resolveL7Coverage(policy, { ...sidecarOnly, rootVerified: false, rootWhy: why })
@@ -1449,6 +1568,7 @@ describe('selector policy with the injector webhooks', () => {
       resolveL7Coverage(selectorPolicy('DENY', [paths]), {
         ...READY,
         namespaces: both,
+        pods: [],
         injectors: withDefaultTag,
       })
     ).toMatchObject({ state: 'sidecar', ambientPods: true });
@@ -1469,6 +1589,7 @@ describe('selector policy with the injector webhooks', () => {
     const coverage = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
       ...READY,
       namespaces: SIDECAR_NS,
+      pods: [],
       injectors: {
         loading: false,
         injectors: [
@@ -1490,6 +1611,7 @@ describe('selector policy with the injector webhooks', () => {
       resolveL7Coverage(selectorPolicy('DENY', [paths]), {
         ...READY,
         namespaces: SIDECAR_NS,
+        pods: [],
         injectors: unreadable,
       })
     ).toMatchObject({ state: 'sidecar', injectorUnverified: true });
@@ -1692,6 +1814,7 @@ describe('review follow-ups', () => {
         ambientEnabled: false,
         rootVerified: false,
         namespaces: SIDECAR_NS,
+        pods: [],
       }).state
     ).toBe('sidecar');
   });
@@ -1717,6 +1840,7 @@ describe('review follow-ups', () => {
         ambientUnknown: true,
         rootVerified: false,
         namespaces: SIDECAR_NS,
+        pods: [],
       }).state
     ).toBe('unknown');
   });
@@ -1734,7 +1858,11 @@ describe('review follow-ups', () => {
 
   it('passes the action on so the note can say what happens to those pods', () => {
     expect(
-      resolveL7Coverage(selectorPolicy('CUSTOM', [fromShop]), { ...READY, namespaces: both })
+      resolveL7Coverage(selectorPolicy('CUSTOM', [fromShop]), {
+        ...READY,
+        namespaces: both,
+        pods: [],
+      })
     ).toMatchObject({ state: 'sidecar', ambientPods: true, action: 'CUSTOM', requirements: [] });
   });
 });
@@ -1794,6 +1922,7 @@ describe('verdicts that depend on how rules combine', () => {
         ambientEnabled: false,
         ambientUnknown: true,
         namespaces: both,
+        pods: [],
       })
     ).toMatchObject({ state: 'sidecar', ambientPods: true, ambientUnconfirmed: true });
   });
@@ -1830,7 +1959,7 @@ describe('a namespace name shared across clusters', () => {
     expect(
       resolveL7Coverage(
         { ...selectorPolicy('DENY', [paths]), cluster: 'b' },
-        { ...READY, namespaces }
+        { ...READY, namespaces, pods: [] }
       ).state
     ).toBe('sidecar');
   });
@@ -1867,6 +1996,7 @@ describe('a root-namespace policy in a sidecar-only mesh', () => {
       ambientPods: 0,
       outsidePods: 0,
       skippedPods: 0,
+      scope: 'mesh',
     });
   });
 
@@ -1877,6 +2007,7 @@ describe('a root-namespace policy in a sidecar-only mesh', () => {
         ambientEnabled: false,
         rootVerified: true,
         namespaces: SIDECAR_NS,
+        pods: [],
       })
     ).not.toHaveProperty('scope');
   });
@@ -1930,8 +2061,12 @@ describe('source.trustDomain at ztunnel, by istiod version', () => {
 
   it('still credits sidecars with the rest of the policy whatever the version', () => {
     expect(
-      resolveL7Coverage(td, { ...READY, namespaces: SIDECAR_NS, trustDomainSupport: 'unknown' })
-        .state
+      resolveL7Coverage(td, {
+        ...READY,
+        namespaces: SIDECAR_NS,
+        pods: [],
+        trustDomainSupport: 'unknown',
+      }).state
     ).toBe('sidecar');
   });
 
@@ -2254,4 +2389,383 @@ describe('a Service bound to a Gateway that is not a waypoint', () => {
         "for shop/shop-waypoint, whether its Gateway acts as a waypoint is not known (its GatewayClass e is Istio's east-west gateway class)",
     });
   });
+});
+
+// A Pod's own label or istio-cni's mark decides its data plane, so a
+// selector policy reads the Pods it matches when they disagree with their
+// namespace's labels.
+describe('a selector policy whose Pods disagree with their namespace', () => {
+  it('says ztunnel enforces it on a Pod enrolled in a sidecar namespace', () => {
+    const optedIn = selectedPod('reviews', 'shop', {
+      app: 'reviews',
+      'istio.io/dataplane-mode': 'ambient',
+      'sidecar.istio.io/inject': 'false',
+    });
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      namespaces: SIDECAR_NS,
+      pods: [optedIn],
+    });
+    expect(result.state).toBe('ztunnel-deny-gaps');
+    expect(result.state === 'ztunnel-deny-gaps' && result.reason).toContain(
+      'the matching Pods are in ambient mode'
+    );
+  });
+
+  it('keeps the verdict open for a Pod ztunnel has not captured in an ambient namespace', () => {
+    const unmarked = selectedPod('reviews', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      pods: [
+        {
+          ...unmarked,
+          jsonData: { ...unmarked.jsonData, status: { phase: 'Running', podIP: '10.0.0.1' } },
+        },
+      ],
+    });
+    expect(result.state === 'unknown' && result.reason).toContain('1 not (fully) captured');
+  });
+
+  it('counts the Pods it sees when a sidecar Pod runs in an ambient namespace', () => {
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      pods: [selectedPod('reviews', 'shop', { app: 'reviews' }, [{ name: 'istio-proxy' }])],
+    });
+    expect(result).toMatchObject({ state: 'selected', envoyPods: 1, ambientPods: 0 });
+    expect(result).not.toHaveProperty('scope');
+  });
+
+  it('keeps the namespace verdict when the Pods agree with it', () => {
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      namespaces: SIDECAR_NS,
+      pods: [selectedPod('reviews', 'shop', { app: 'reviews' }, [{ name: 'istio-proxy' }])],
+    });
+    expect(result.state).toBe('sidecar');
+  });
+
+  it('marks a ztunnel verdict as judged from the Pods', () => {
+    const optedIn = selectedPod('reviews', 'shop', {
+      app: 'reviews',
+      'istio.io/dataplane-mode': 'ambient',
+      'sidecar.istio.io/inject': 'false',
+    });
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      namespaces: SIDECAR_NS,
+      pods: [optedIn],
+    });
+    expect(result).toMatchObject({ state: 'ztunnel-deny-gaps', scope: 'pods' });
+  });
+
+  // A stopped injector istiod may give the sidecars no config at all, which
+  // only the namespace verdict says.
+  it('keeps the stopped-injector warning when some Pods are in ambient', () => {
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      namespaces: SIDECAR_NS,
+      pods: [
+        selectedPod('reviews', 'shop', { app: 'reviews' }, [{ name: 'istio-proxy' }]),
+        selectedPod('opted', 'shop', {
+          app: 'reviews',
+          'istio.io/dataplane-mode': 'ambient',
+          'sidecar.istio.io/inject': 'false',
+        }),
+      ],
+      injectors: {
+        loading: false,
+        injectors: [
+          {
+            configuration: 'istio-sidecar-injector',
+            webhook: 'namespace.sidecar-injector.istio.io',
+            namespaceSelector: { matchLabels: { 'istio-injection': 'enabled' } },
+            service: { namespace: 'istio-system', name: 'istiod', port: 443 },
+            serving: 'stopped' as const,
+            stoppedIstiods: ['istio-system/istiod'],
+            unavailableIstiods: [{ istiod: 'istio-system/istiod' }],
+          },
+        ],
+      },
+    });
+    // The ambient Pod it read is still named beside the warning.
+    expect(result).toMatchObject({
+      state: 'sidecar',
+      injectorStopped: true,
+      ambientPods: true,
+      ambientFrom: 'pods',
+    });
+  });
+
+  for (const [what, injectors] of [
+    ['unverified', { loading: false, injectors: [], unreadable: true }],
+    [
+      'unchecked',
+      {
+        loading: false,
+        injectors: [
+          {
+            configuration: 'istio-sidecar-injector',
+            webhook: 'namespace.sidecar-injector.istio.io',
+            namespaceSelector: { matchLabels: { 'istio-injection': 'enabled' } },
+            service: { namespace: 'istio-system', name: 'istiod', port: 443 },
+            serving: 'unreadable',
+          },
+        ],
+      },
+    ],
+  ] as const) {
+    it(`keeps the namespace verdict when the injector is ${what}`, () => {
+      const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        namespaces: SIDECAR_NS,
+        pods: [
+          selectedPod('opted', 'shop', {
+            app: 'reviews',
+            'istio.io/dataplane-mode': 'ambient',
+            'sidecar.istio.io/inject': 'false',
+          }),
+        ],
+        injectors: injectors as any,
+      });
+      expect(result).toMatchObject({
+        state: 'sidecar',
+        ...(what === 'unverified' ? { injectorUnverified: true } : { injectorUnchecked: true }),
+      });
+    });
+  }
+
+  // This namespace may be the root, whose policies reach every namespace, so
+  // its own Pods do not say where the policy applies.
+  it('keeps the unconfirmed-root note when the namespace may be the root', () => {
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths], 'ops'), {
+      ...READY,
+      ambientEnabled: false,
+      rootVerified: false,
+      namespaces: [namespace('ops')],
+      pods: [selectedPod('reviews', 'ops', { app: 'reviews' }, [{ name: 'istio-proxy' }])],
+    });
+    expect(result.state).toBe('unknown');
+    expect(result.state === 'unknown' && result.reason).toContain(
+      'unless it is the mesh root namespace, which is not confirmed'
+    );
+  });
+
+  // istio-cni marks it once its network is set up, so it joins the namespace.
+  it('does not let a Pod that has not started hold an ambient namespace open', () => {
+    const waiting = selectedPod('waiting', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      pods: [
+        selectedPod('reviews', 'shop'),
+        { ...waiting, jsonData: { ...waiting.jsonData, status: { phase: 'Pending' } } },
+      ],
+    });
+    expect(result.state).toBe('ztunnel-deny-gaps');
+  });
+
+  it('names a Pod ztunnel has not captured beside the verdict on the ones it has', () => {
+    const unmarked = selectedPod('unmarked', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      pods: [
+        selectedPod('reviews', 'shop'),
+        {
+          ...unmarked,
+          jsonData: { ...unmarked.jsonData, status: { phase: 'Running', podIP: '10.0.0.2' } },
+        },
+      ],
+    });
+    expect(result).toMatchObject({ state: 'selected', ambientPods: 1, unenrolledPods: 1 });
+    expect(result.state === 'selected' && result.ambientCoverage?.state).toBe('ztunnel-deny-gaps');
+  });
+
+  // ztunnel has captured none of them yet, so it has no verdict to give.
+  it('names a Pod that has not started apart from the captured ones', () => {
+    const waiting = selectedPod('waiting', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      pods: [
+        selectedPod('reviews', 'shop', { app: 'reviews' }, [{ name: 'istio-proxy' }]),
+        { ...waiting, jsonData: { ...waiting.jsonData, status: { phase: 'Pending' } } },
+      ],
+    });
+    expect(result).toMatchObject({
+      state: 'selected',
+      envoyPods: 1,
+      ambientPods: 0,
+      startingPods: 1,
+    });
+    expect(result.state === 'selected' && result.ambientCoverage).toBeUndefined();
+  });
+
+  // Neither a sidecar nor ztunnel enforces anything on it.
+  it('does not call a Pod that opted out of injection enforced by sidecars', () => {
+    const optedOut = selectedPod(
+      'reviews',
+      'shop',
+      { app: 'reviews', 'sidecar.istio.io/inject': 'false' },
+      [],
+      false
+    );
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      namespaces: SIDECAR_NS,
+      pods: [
+        {
+          ...optedOut,
+          jsonData: { ...optedOut.jsonData, status: { phase: 'Running', podIP: '10.0.0.4' } },
+        },
+      ],
+    });
+    expect(result).toMatchObject({ state: 'selected', envoyPods: 0, outsidePods: 1 });
+  });
+
+  it('says the Pods could not be read beside a namespace verdict', () => {
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      namespaces: SIDECAR_NS,
+      pods: null,
+      podsComplete: false,
+      podsUnread: true,
+    });
+    expect(result).toMatchObject({ state: 'sidecar', podsUnread: true });
+  });
+
+  // The policy page searches for ztunnel more narrowly than the Pod badge.
+  it('says ztunnel could not be checked, not that none runs, for a marked Pod', () => {
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      ambientEnabled: false,
+      namespaces: SIDECAR_NS,
+      pods: [selectedPod('reviews', 'shop')],
+    });
+    expect(result.state === 'unknown' && result.reason).toContain(
+      'no ztunnel was found in the namespaces searched for it'
+    );
+  });
+
+  // Redirected but never accepted, its connections fail: not outside the mesh.
+  it('does not count a pending Pod as outside when no ztunnel runs', () => {
+    const pending = selectedPod('reviews', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      ambientEnabled: false,
+      pods: [
+        {
+          ...pending,
+          metadata: {
+            ...pending.metadata,
+            annotations: { 'ambient.istio.io/redirection': 'pending' },
+          },
+          jsonData: { ...pending.jsonData, status: { phase: 'Running', podIP: '10.0.0.1' } },
+        },
+      ],
+    });
+    expect(result.state).toBe('unknown');
+  });
+
+  it('counts a Pod meant for ambient as outside when no ztunnel runs', () => {
+    const unmarked = selectedPod('reviews', 'shop', { app: 'reviews' }, [], false);
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      ambientEnabled: false,
+      pods: [
+        {
+          ...unmarked,
+          jsonData: { ...unmarked.jsonData, status: { phase: 'Running', podIP: '10.0.0.1' } },
+        },
+      ],
+    });
+    expect(result).toMatchObject({ state: 'selected', outsidePods: 1, envoyPods: 0 });
+  });
+});
+
+describe('l7PodQuery', () => {
+  const root = { rootNamespace: 'istio-system', rootVerified: true };
+  it('reads the policy namespace for a selector policy', () => {
+    expect(l7PodQuery(selectorPolicy('DENY', [paths]), root)).toEqual({
+      namespace: 'shop',
+      labelSelector: 'app=reviews',
+    });
+  });
+  it('reads the whole cluster for a selector in the confirmed root', () => {
+    expect(l7PodQuery(selectorPolicy('DENY', [paths], 'istio-system'), root)).toEqual({
+      labelSelector: 'app=reviews',
+    });
+  });
+  it('reads the whole policy namespace for a namespace-wide policy', () => {
+    expect(
+      l7PodQuery(
+        {
+          ...selectorPolicy('DENY', [paths]),
+          attachmentKind: 'namespace',
+          selectorLabels: undefined,
+        },
+        root
+      )
+    ).toEqual({ namespace: 'shop' });
+  });
+  it('asks for nothing when no Pod decides the verdict', () => {
+    expect(l7PodQuery(policy(), root).labelSelector).toBe(NO_POD_SELECTOR);
+  });
+});
+
+// A verdict that no Pod decides should not wait for, or read, the Pod list.
+describe('policyReadsPods', () => {
+  const root = { rootNamespace: 'istio-system', rootVerified: true };
+  it('reads Pods for an L7 selector policy', () => {
+    expect(policyReadsPods(selectorPolicy('DENY', [paths]), root)).toBe(true);
+  });
+  it('skips a targetRef policy', () => {
+    expect(policyReadsPods(policy(), root)).toBe(false);
+  });
+  it('skips a dry-run policy', () => {
+    const dry = selectorPolicy('DENY', [paths]);
+    expect(
+      policyReadsPods(
+        { ...dry, metadata: { ...dry.metadata, annotations: { 'istio.io/dry-run': 'true' } } },
+        root
+      )
+    ).toBe(false);
+  });
+  it('skips an L4 ALLOW or DENY policy', () => {
+    expect(policyReadsPods({ ...selectorPolicy('ALLOW', []), l7Requirements: [] }, root)).toBe(
+      false
+    );
+  });
+  it('skips a namespace-wide policy in the confirmed root, not a selector one', () => {
+    const wide = {
+      ...selectorPolicy('DENY', [paths], 'istio-system'),
+      attachmentKind: 'namespace',
+    };
+    expect(policyReadsPods(wide as L7Subject, root)).toBe(false);
+    expect(policyReadsPods(wide as L7Subject, { ...root, rootVerified: false })).toBe(true);
+    expect(policyReadsPods(selectorPolicy('DENY', [paths], 'istio-system'), root)).toBe(true);
+  });
+});
+
+// Only a Pod meant for ambient waits for istio-cni; any other Pending Pod is
+// outside the mesh whether it starts or not.
+describe('a mesh-wide selector over a Pod that has not started', () => {
+  const pendingPod = (namespaceName: string, labels: Record<string, string> = {}) => {
+    const p = selectedPod('waiting', namespaceName, { app: 'reviews', ...labels }, [], false);
+    return { ...p, jsonData: { ...p.jsonData, status: { phase: 'Pending' } } };
+  };
+  const inputs = (pod: any) => ({
+    ...READY,
+    rootVerified: true,
+    namespaces: [namespace('istio-system'), namespace('legacy'), ...READY.namespaces!],
+    pods: [selectedPod('reviews', 'legacy', { app: 'reviews' }, [{ name: 'istio-proxy' }]), pod],
+  });
+
+  for (const [what, pod] of [
+    ['in a namespace with no mesh labels', pendingPod('legacy')],
+    ['labelled dataplane-mode=none', pendingPod('shop', { 'istio.io/dataplane-mode': 'none' })],
+  ] as const) {
+    it(`counts one ${what} as outside the mesh`, () => {
+      expect(
+        resolveL7Coverage(selectorPolicy('DENY', [paths], 'istio-system'), inputs(pod))
+      ).toMatchObject({ state: 'selected', envoyPods: 1, outsidePods: 1 });
+    });
+  }
 });

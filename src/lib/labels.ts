@@ -9,7 +9,7 @@ export const DATAPLANE_MODE = 'istio.io/dataplane-mode';
 export const AMBIENT_REDIRECTION = 'ambient.istio.io/redirection';
 export const SIDECAR_INJECTION = 'istio-injection';
 export const REVISION = 'istio.io/rev';
-/** Set as either a label or an annotation; `podMeshState` checks both. */
+/** Set as a label or an annotation; istiod reads the label when there is one (`injectionOptedOut`). */
 export const SIDECAR_INJECT_ANNOTATION = 'sidecar.istio.io/inject';
 
 export const USE_WAYPOINT = 'istio.io/use-waypoint';

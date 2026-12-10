@@ -3,10 +3,15 @@ import { trustDomainConditionPaths } from './analyze';
 import { dataPlaneUnknownReasonText } from './controlPlaneParse';
 import { useMeshStatus } from './detect';
 import { useSidecarInjectors } from './injection';
-import { istiodTrustDomainSupport, L7Subject, resolveL7Coverage } from './l7decision';
+import {
+  istiodTrustDomainSupport,
+  l7PodQuery,
+  L7Subject,
+  policyReadsPods,
+  resolveL7Coverage,
+} from './l7decision';
 import { NO_OBJECT } from './labels';
 import { useMeshConfig } from './meshConfig';
-import { labelSelector, NO_POD_SELECTOR } from './policyScope';
 import { namespaceListed } from './readScope';
 import { useCoveredList, useReadScope } from './useReadScope';
 import { splitBindings } from './waypointClass';
@@ -42,21 +47,12 @@ export function useL7Coverage(policy: L7Subject) {
     rootCandidates,
     loading: meshConfigLoading,
   } = useMeshConfig(policy.cluster);
-  // Only a selector in the confirmed root crosses namespaces, so only then are
-  // Pods read, and only the matching ones in the policy's own cluster. Hooks
-  // cannot be skipped, so any other policy asks its own namespace for a label
-  // no Pod carries: an empty answer that needs no cluster-wide access.
-  const rootSelector =
-    rootVerified &&
-    policy.metadata.namespace === rootNamespace &&
-    policy.attachmentKind === 'selector';
+  const readsPods = policyReadsPods(policy, { rootNamespace, rootVerified });
   const inCluster = policy.cluster ? { cluster: policy.cluster } : {};
-  const { query: podQuery, list: podList } = useCoveredList(K8s.ResourceClasses.Pod, {
-    ...inCluster,
-    ...(rootSelector
-      ? { labelSelector: labelSelector(policy.selectorLabels) }
-      : { namespace: policy.metadata.namespace, labelSelector: NO_POD_SELECTOR }),
-  });
+  const { query: podQuery, list: podList } = useCoveredList(
+    K8s.ResourceClasses.Pod,
+    l7PodQuery(policy, { rootNamespace, rootVerified })
+  );
   const podState = podList.state;
   const [pods] = podQuery;
   // Accounts limited to their own namespaces cannot list them all, but can
@@ -90,7 +86,7 @@ export function useL7Coverage(policy: L7Subject) {
   const gatewayClasses = classList.state === 'complete' ? classQuery.items : null;
   // One cluster here: the policy's own.
   const { waypoints, undecided, why } = splitBindings(gateways, gatewayClasses as any);
-  // A selector policy is enforced by whichever data plane its namespace uses.
+  // A selector policy is enforced by whichever data plane its Pods use.
   const injectors = useSidecarInjectors(policy.cluster);
   const limit = useReadScope().limitFor(policy.cluster);
 
@@ -114,7 +110,7 @@ export function useL7Coverage(policy: L7Subject) {
       // The istiod version decides only source.trustDomain, so only such a
       // policy waits for it; an empty list before it answers is no version.
       (istiodListState === 'loading' && trustDomainConditionPaths(policy.spec?.rules).length > 0) ||
-      (rootSelector && podState === 'loading'),
+      (readsPods && podState === 'loading'),
     waypoints,
     undecidedWaypoints: undecided,
     notWaypointWhy: why,
@@ -125,6 +121,7 @@ export function useL7Coverage(policy: L7Subject) {
     namespaces: namespaceList,
     pods: pods as any,
     podsComplete: podState === 'complete',
+    podsUnread: readsPods && (podState === 'unreadable' || podState === 'partial'),
     services: serviceList.state === 'complete' ? services : null,
     injectors,
     rootNamespace,

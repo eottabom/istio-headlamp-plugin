@@ -9,6 +9,7 @@ import {
   InjectorStateLike,
   namespaceOf,
   podMeshState,
+  unsureOwnerState,
   workloadMeshState,
   workloadPods,
 } from '../lib/mesh';
@@ -58,6 +59,9 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   // the same cached list instead of asking again for each row.
   const { query: podQuery } = useCoveredList(K8s.ResourceClasses.Pod);
   const [pods] = podQuery;
+  // The same list the workload page shows, so no request of its own.
+  const { query: replicaSetQuery } = useCoveredList(K8s.ResourceClasses.ReplicaSet);
+  const [replicaSets] = replicaSetQuery;
   const { clusters, limitFor } = useReadScope();
   const injectors = useSidecarInjectors(workload.cluster);
 
@@ -69,7 +73,27 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   // A CronJob has no selector and never runs pods of its own.
   if (!(workload.jsonData as any)?.spec?.selector) return dash;
 
-  const own = pods ? workloadPods(workload, pods) : [];
+  const scope = { cluster: workload.cluster, namespace: workload.metadata.namespace ?? '' };
+  // Only a Deployment's pods are tied through a ReplicaSet.
+  const replicaSetRead =
+    (workload.jsonData as any)?.kind === 'Deployment'
+      ? readFor(
+          replicaSetQuery,
+          requestOf(K8s.ResourceClasses.ReplicaSet, []),
+          scope,
+          clusters,
+          limitFor
+        )
+      : 'complete';
+  const { pods: own, unsure } = pods
+    ? workloadPods(workload, pods, {
+        items: replicaSets,
+        complete: replicaSetRead === 'complete',
+      })
+    : { pods: [], unsure: 0 };
+  if (unsure > 0) {
+    return <MeshBadge state={unsureOwnerState(unsure, replicaSetRead === 'loading')} />;
+  }
   if (own.some(pod => ambientCaptureOf(pod) === 'enabled')) {
     return (
       <EnrolledWorkloadMeshBadge
@@ -85,13 +109,7 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   // A failed list can still hold the pods of the namespaces that answered, so
   // finding none here does not mean the workload has none. Only this
   // workload's own cluster and namespace decide, listed one at a time.
-  const read = readFor(
-    podQuery,
-    requestOf(K8s.ResourceClasses.Pod, []),
-    { cluster: workload.cluster, namespace: workload.metadata.namespace ?? '' },
-    clusters,
-    limitFor
-  );
+  const read = readFor(podQuery, requestOf(K8s.ResourceClasses.Pod, []), scope, clusters, limitFor);
   if (read === 'unreadable' || read === 'partial') {
     return <MeshBadge state={{ mode: 'unknown', reason: 'pods not readable' }} />;
   }

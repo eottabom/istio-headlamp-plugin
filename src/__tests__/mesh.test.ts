@@ -15,6 +15,7 @@ import {
   podMode,
   proxyContainer,
   resolveWaypoint,
+  unsureOwnerState,
   waypointCoverage,
   waypointKey,
   workloadMeshState,
@@ -1625,7 +1626,7 @@ describe('workloadPods', () => {
     const otherApp = labelled('legacy', { app: 'api' });
     const otherNamespace = labelled('shop', { app: 'web' });
     expect(
-      workloadPods(workload({ matchLabels: { app: 'web' } }), [mine, otherApp, otherNamespace])
+      workloadPods(workload({ matchLabels: { app: 'web' } }), [mine, otherApp, otherNamespace]).pods
     ).toEqual([mine]);
   });
 
@@ -1636,11 +1637,12 @@ describe('workloadPods', () => {
       matchLabels: { app: 'web' },
       matchExpressions: [{ key: 'track', operator: 'In', values: ['stable'] }],
     });
-    expect(workloadPods(w, [stable, canary])).toEqual([stable]);
+    expect(workloadPods(w, [stable, canary]).pods).toEqual([stable]);
     expect(
       workloadPods(workload({ matchExpressions: [{ key: 'track', operator: 'Exists' }] }), [stable])
+        .pods
     ).toEqual([stable]);
-    expect(workloadPods(workload({}), [stable])).toEqual([]);
+    expect(workloadPods(workload({}), [stable]).pods).toEqual([]);
   });
 
   it('takes the pods of its own cluster only, in a multi-cluster view', () => {
@@ -1648,7 +1650,7 @@ describe('workloadPods', () => {
     const mine = inCluster('a', labelled('legacy', { app: 'web' }));
     const twin = inCluster('b', labelled('legacy', { app: 'web' }));
     const w = inCluster('a', workload({ matchLabels: { app: 'web' } }));
-    expect(workloadPods(w, [mine, twin])).toEqual([mine]);
+    expect(workloadPods(w, [mine, twin]).pods).toEqual([mine]);
   });
 
   it('leaves out evicted and completed pods', () => {
@@ -1658,15 +1660,131 @@ describe('workloadPods', () => {
       spec: {},
       status: { phase: 'Failed' },
     });
-    expect(workloadPods(workload({ matchLabels: { app: 'web' } }), [live, evicted])).toEqual([
+    expect(workloadPods(workload({ matchLabels: { app: 'web' } }), [live, evicted]).pods).toEqual([
       live,
     ]);
   });
 
+  describe('by controller', () => {
+    const owner = (kind: string, name: string, uid: string, apiVersion = 'apps/v1') => ({
+      apiVersion,
+      kind,
+      name,
+      uid,
+      controller: true,
+    });
+    const run = (
+      name: string,
+      ref?: object,
+      labels: Record<string, string> = {},
+      cluster?: string
+    ) => ({
+      ...asObj({
+        metadata: {
+          name,
+          namespace: 'legacy',
+          labels: { app: 'web', ...labels },
+          ...(ref ? { ownerReferences: [ref] } : {}),
+        },
+        spec: {},
+      }),
+      ...(cluster ? { cluster } : {}),
+    });
+    const owned = (kind: string, uid: string, name = 'web', cluster?: string) => ({
+      ...asObj({
+        kind,
+        metadata: { name, namespace: 'legacy', uid },
+        spec: { selector: { matchLabels: { app: 'web' } } },
+      }),
+      ...(cluster ? { cluster } : {}),
+    });
+    const replicaSet = (name: string, uid: string, deploymentUid: string, cluster?: string) => ({
+      ...asObj({
+        metadata: {
+          name,
+          namespace: 'legacy',
+          uid,
+          ownerReferences: [owner('Deployment', 'x', deploymentUid)],
+        },
+      }),
+      ...(cluster ? { cluster } : {}),
+    });
+    const whole = (items: any[]) => ({ items, complete: true });
+
+    it('takes the pods a StatefulSet or Job controls, not those of another controller', () => {
+      const mine = run('web-0', owner('StatefulSet', 'web', 's1'));
+      const theirs = run('other-0', owner('StatefulSet', 'other', 's2'));
+      expect(workloadPods(owned('StatefulSet', 's1'), [mine, theirs], whole([])).pods).toEqual([
+        mine,
+      ]);
+      // Only a Deployment runs pods through a ReplicaSet named after it.
+      const viaSet = run('web-abc-1', owner('ReplicaSet', 'web-abc', 'r1'), {
+        'pod-template-hash': 'abc',
+      });
+      expect(workloadPods(owned('StatefulSet', 's1'), [viaSet], whole([])).pods).toEqual([]);
+      const job = run('web-abc', owner('Job', 'web', 'j1', 'batch/v1'));
+      expect(workloadPods(owned('Job', 'j1'), [job, mine], whole([])).pods).toEqual([job]);
+    });
+
+    it('ties a Deployment to its pods through the ReplicaSet that controls them', () => {
+      const mine = run('a', owner('ReplicaSet', 'adopted', 'r1'));
+      const theirs = run('b', owner('ReplicaSet', 'web-abc', 'r2'), { 'pod-template-hash': 'abc' });
+      const sets = whole([replicaSet('adopted', 'r1', 'd1'), replicaSet('web-abc', 'r2', 'd2')]);
+      expect(workloadPods(owned('Deployment', 'd1'), [mine, theirs], sets)).toEqual({
+        pods: [mine],
+        unsure: 0,
+      });
+    });
+
+    it('does not take a ReplicaSet it cannot see for the Deployment’s, whatever its name', () => {
+      // Named as the Deployment controller names its own: still not proof.
+      const named = run('a', owner('ReplicaSet', 'web-abc', 'r1'), { 'pod-template-hash': 'abc' });
+      const other = run('b', owner('ReplicaSet', 'adopted', 'r9'));
+      const notYet = { items: null, complete: false };
+      expect(workloadPods(owned('Deployment', 'd1'), [named, other], notYet)).toEqual({
+        pods: [],
+        unsure: 2,
+      });
+      // A whole list without them: their ReplicaSets are gone.
+      expect(workloadPods(owned('Deployment', 'd1'), [named, other], whole([]))).toEqual({
+        pods: [],
+        unsure: 0,
+      });
+      // Listed but adopted by another Deployment.
+      const adopted = whole([replicaSet('web-abc', 'r1', 'd2')]);
+      expect(workloadPods(owned('Deployment', 'd1'), [named], adopted).pods).toEqual([]);
+    });
+
+    it('does not read a ReplicaSet of another cluster or API group', () => {
+      const pod = run('a', owner('ReplicaSet', 'adopted', 'r1'), {}, 'a');
+      const sets = whole([replicaSet('adopted', 'r1', 'd1', 'b')]);
+      expect(workloadPods(owned('Deployment', 'd1', 'web', 'a'), [pod], sets).pods).toEqual([]);
+      const foreign = run('b', owner('ReplicaSet', 'web-abc', 'r2', 'example.com/v1'), {
+        'pod-template-hash': 'abc',
+      });
+      expect(workloadPods(owned('Deployment', 'd1'), [foreign], whole([])).pods).toEqual([]);
+    });
+
+    it('leaves out a pod no controller has adopted yet', () => {
+      expect(workloadPods(owned('ReplicaSet', 'r1'), [run('a')], whole([])).pods).toEqual([]);
+    });
+
+    it('says how many pods could not be tied and why', () => {
+      expect(unsureOwnerState(1, true)).toEqual({
+        mode: 'unknown',
+        reason:
+          '1 matching pod names a ReplicaSet not listed yet, so whether this Deployment runs it is not known',
+      });
+      expect(unsureOwnerState(2, false).reason).toBe(
+        '2 matching pods name ReplicaSets not readable here, so whether this Deployment runs them is not known'
+      );
+    });
+  });
+
   it('does not claim every pod when the workload has no selector', () => {
     const any = labelled('legacy', { app: 'web' });
-    expect(workloadPods(workload(undefined), [any])).toEqual([]);
-    expect(workloadPods(workload({ matchLabels: {} }), [any])).toEqual([]);
+    expect(workloadPods(workload(undefined), [any]).pods).toEqual([]);
+    expect(workloadPods(workload({ matchLabels: {} }), [any]).pods).toEqual([]);
   });
 });
 

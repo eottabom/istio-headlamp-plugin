@@ -150,7 +150,7 @@ The plugin needs read access to:
 
 - **Istio APIs:** networking.istio.io, security.istio.io, telemetry.istio.io, extensions.istio.io
 - **Gateway API:** Gateway objects
-- **Kubernetes resources:** Namespaces, Services, Pods (an AuthorizationPolicy page with L7 attributes, or an AUDIT or CUSTOM action, reads the Pods it applies to, whose own labels or capture marks can differ from their namespace's: those its selector matches, every Pod of its namespace when it has none, or across the cluster for a selector in the mesh root namespace; where they cannot be listed, the page says the verdict comes from the namespace labels alone), Deployments and DaemonSets (ztunnel and istio-cni are looked up in every namespace an istiod is in, `istio-system` and `kube-system`)
+- **Kubernetes resources:** Namespaces, Services, Pods (an AuthorizationPolicy page with L7 attributes, or an AUDIT or CUSTOM action, reads the Pods it applies to, whose own labels or capture marks can differ from their namespace's: those its selector matches, every Pod of its namespace when it has none, or across the cluster for a selector in the mesh root namespace; where they cannot be listed, the page says the verdict comes from the namespace labels alone), Deployments and DaemonSets (ztunnel and istio-cni are looked up in every namespace an istiod is in, `istio-system` and `kube-system`), ReplicaSets (the Workloads page ties a Deployment's Pods through them; where they cannot be listed, a Deployment row with matching Pods is `Unknown`)
 - **Optional:** DaemonSets across namespaces, for the Mesh column to tell that no ztunnel runs for a Pod istio-cni redirected (the ztunnel chart installs into its release namespace). Without them, or when cluster settings limit the namespaces Headlamp lists, the Mesh column does not show `Ambient, no ztunnel`; other pages look for ztunnel only in the namespaces above.
 - **Optional:** Deployments across namespaces, to find the istiod control-plane namespace (such as `aks-istio-system` on the AKS add-on; an istiod scaled to zero is passed over once its Pods are gone; falls back to `istio-system`). Without them, unless a running istiod is found in `istio-system`, a ztunnel or istio-cni not found in `istio-system` or `kube-system` is shown as "cannot determine" rather than absent, since it may run next to istiod
 - **Optional:** ConfigMaps in that namespace, and in every other namespace a running istiod is found in (each istiod reads the mesh config of its own namespace), to find a custom mesh root namespace (Istio's default, `istio-system`, when no mesh config sets one, wherever istiod runs). Without them, or when the mesh configs name different roots, the root is unconfirmed: a policy in a namespace that may be the root, such as an ambient `AuthorizationPolicy` that may be mesh-wide, is shown as "cannot determine" rather than judged for one namespace
@@ -244,8 +244,8 @@ Every page ends with a **Full spec** section, so nothing in the resource is ever
   leaves the redirection, so its connections fail if no ztunnel runs on its node), and
   `Out of mesh` when istio-cni has not marked it. A Pod relabelled
   `istio.io/dataplane-mode=none` stays `Ambient` until istio-cni drops its mark. `Not started` names a Pod still waiting for its IP that has no sidecar and is not
-  captured, and `Finished` one that Succeeded or Failed. A workload row shows the mode of its
-  running Pods, with a share such as `Sidecar 2/3` when they differ, in yellow when any of them
+  captured, and `Finished` one that Succeeded or Failed. A workload row shows the mode of the
+  running Pods it controls (a Deployment through its ReplicaSets), with a share such as `Sidecar 2/3` when they differ, in yellow when any of them
   is not captured as asked or is redirected to a missing ztunnel. While more pages of a Pod list remain to load, Headlamp (v0.46) does
   not watch it, so the column shows each Pod as it was when the page loaded.
 

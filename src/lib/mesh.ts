@@ -909,12 +909,87 @@ export function waypointCoverage(
   return map;
 }
 
+interface OwnerReference {
+  apiVersion?: string;
+  kind?: string;
+  name?: string;
+  uid?: string;
+  controller?: boolean;
+}
+
+/** The owner that controls `obj`; the API server allows at most one. */
+export function controllerOf(obj: KubeObject | null | undefined): OwnerReference | undefined {
+  const refs = (obj?.jsonData as any)?.metadata?.ownerReferences;
+  return Array.isArray(refs) ? refs.find((ref: OwnerReference) => ref?.controller) : undefined;
+}
+
+/** The ReplicaSets a workload's pods may name, and whether the list is whole. */
+export interface ReplicaSetsSeen {
+  items: KubeObject[] | null | undefined;
+  /** The list answered in full for the workload's cluster and namespace. */
+  complete: boolean;
+}
+
+/**
+ * Whether `workload` controls `pod`. A ReplicaSet, StatefulSet, DaemonSet or
+ * Job is the pod's own controller. A Deployment controls the ReplicaSet that
+ * controls the pod, read from the ReplicaSet list. A ReplicaSet missing from
+ * a whole list is gone; missing from a list still loading or refused it is
+ * `unsure`. Its name is no proof: a ReplicaSet named after the Deployment
+ * can be adopted by another one once orphaned.
+ */
+export function ownsPod(
+  workload: KubeObject,
+  pod: KubeObject,
+  replicaSets: ReplicaSetsSeen
+): 'yes' | 'no' | 'unsure' {
+  const uid = workload.metadata.uid;
+  if (!uid) return 'yes';
+  // A pod with no controller is not run by the workload yet: one its
+  // selector matches is adopted (ClaimPods), and counts from then on.
+  const ref = controllerOf(pod);
+  if (!ref) return 'no';
+  if (ref.uid === uid) return 'yes';
+  const kind = (workload.jsonData as any)?.kind;
+  if (kind !== 'Deployment' || ref.kind !== 'ReplicaSet' || !ref.apiVersion?.startsWith('apps/')) {
+    return 'no';
+  }
+  const listed = (replicaSets.items ?? []).find(
+    rs =>
+      rs.cluster === workload.cluster &&
+      rs.metadata.namespace === workload.metadata.namespace &&
+      rs.metadata.uid === ref.uid
+  );
+  if (listed) return controllerOf(listed)?.uid === uid ? 'yes' : 'no';
+  return replicaSets.complete ? 'no' : 'unsure';
+}
+
+/**
+ * A Deployment row while some matching pods name a ReplicaSet that is not
+ * listed: which of them it runs is not known, so neither is its mode.
+ */
+export function unsureOwnerState(unsure: number, loading: boolean): MeshState {
+  const one = unsure === 1;
+  return {
+    mode: 'unknown',
+    reason: `${unsure} matching ${one ? 'pod names a ReplicaSet' : 'pods name ReplicaSets'} not ${
+      loading ? 'listed yet' : 'readable here'
+    }, so whether this Deployment runs ${one ? 'it' : 'them'} is not known`,
+  };
+}
+
 /**
  * The live pods a workload runs: same namespace, labels matching
- * `spec.selector`. Evicted and completed pods are left out, they are in no
- * mesh any more and would skew the count.
+ * `spec.selector`, and controlled by it (Kubernetes does not stop two
+ * controllers' selectors overlapping). Evicted and completed pods are left
+ * out, they are in no mesh any more and would skew the count. `unsure`
+ * counts the matching pods whose controller could not be told.
  */
-export function workloadPods(workload: KubeObject, pods: KubeObject[]): KubeObject[] {
+export function workloadPods(
+  workload: KubeObject,
+  pods: KubeObject[],
+  replicaSets: ReplicaSetsSeen = { items: [], complete: true }
+): { pods: KubeObject[]; unsure: number } {
   const selector: LabelSelector | undefined = (workload.jsonData as any)?.spec?.selector;
   // An empty selector would match every pod; a CronJob has none at all.
   if (
@@ -922,17 +997,25 @@ export function workloadPods(workload: KubeObject, pods: KubeObject[]): KubeObje
     (Object.keys(selector.matchLabels ?? {}).length === 0 &&
       (selector.matchExpressions ?? []).length === 0)
   ) {
-    return [];
+    return { pods: [], unsure: 0 };
   }
-  return pods.filter(pod => {
-    return (
+  const own: KubeObject[] = [];
+  let unsure = 0;
+  for (const pod of pods) {
+    if (
       // In a multi-cluster view the pod list holds every selected cluster.
-      pod.cluster === workload.cluster &&
-      pod.metadata.namespace === workload.metadata.namespace &&
-      !podFinished(pod) &&
-      selectorMatches(selector, labelsOf(pod))
-    );
-  });
+      pod.cluster !== workload.cluster ||
+      pod.metadata.namespace !== workload.metadata.namespace ||
+      podFinished(pod) ||
+      !selectorMatches(selector, labelsOf(pod))
+    ) {
+      continue;
+    }
+    const owned = ownsPod(workload, pod, replicaSets);
+    if (owned === 'yes') own.push(pod);
+    else if (owned === 'unsure') unsure++;
+  }
+  return { pods: own, unsure };
 }
 
 // When a workload's pods disagree, name the mesh mode some of them are in.

@@ -7,11 +7,15 @@ import { render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { meshColumnsProcessor } from '../integration/tableColumns';
 
-const lists = vi.hoisted(() => ({ Namespace: [] as any[], Pod: [] as any[] }));
+const lists = vi.hoisted(() => ({
+  Namespace: [] as any[],
+  Pod: [] as any[],
+  ReplicaSet: [] as any[],
+}));
 const ztunnel = vi.hoisted(() => vi.fn(() => 'missing'));
 
 vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
-  K8s: { ResourceClasses: { Namespace: 'Namespace', Pod: 'Pod' } },
+  K8s: { ResourceClasses: { Namespace: 'Namespace', Pod: 'Pod', ReplicaSet: 'ReplicaSet' } },
   Router: { createRouteURL: () => '/' },
 }));
 vi.mock('../resources/base', () => ({ IstioObject: class {} }));
@@ -20,7 +24,7 @@ vi.mock('../lib/detect', () => ({ useZtunnelPresence: ztunnel }));
 vi.mock('../lib/injection', () => ({ useSidecarInjectors: () => null }));
 // Shaped like Headlamp's list result: it destructures, but is not an array.
 vi.mock('../lib/useReadScope', () => ({
-  useCoveredList: (kind: 'Namespace' | 'Pod') => ({
+  useCoveredList: (kind: 'Namespace' | 'Pod' | 'ReplicaSet') => ({
     query: {
       items: lists[kind],
       *[Symbol.iterator]() {
@@ -76,6 +80,7 @@ describe('Mesh cells with no ztunnel in the cluster', () => {
   beforeEach(() => {
     lists.Namespace = [namespace];
     lists.Pod = [];
+    lists.ReplicaSet = [];
     ztunnel.mockClear();
   });
 
@@ -99,5 +104,36 @@ describe('Mesh cells with no ztunnel in the cluster', () => {
     };
     render(column('headlamp-workloads').render(workload));
     expect(screen.getByText('Ambient, no ztunnel')).toBeTruthy();
+  });
+
+  // Its selector matches, but another Deployment's ReplicaSet runs it.
+  it('leaves out of a Deployment row a Pod another Deployment runs', () => {
+    const theirs = pod('a', 'enabled');
+    const ref = {
+      apiVersion: 'apps/v1',
+      kind: 'ReplicaSet',
+      name: 'rs',
+      uid: 'r2',
+      controller: true,
+    };
+    (theirs.metadata as any).ownerReferences = [ref];
+    lists.Pod = [theirs];
+    lists.ReplicaSet = [
+      {
+        metadata: { name: 'rs', namespace: 'shop', uid: 'r2' },
+        jsonData: {
+          metadata: {
+            ownerReferences: [{ kind: 'Deployment', name: 'other', uid: 'd2', controller: true }],
+          },
+        },
+      },
+    ];
+    const workload = {
+      metadata: { name: 'reviews', namespace: 'shop', uid: 'd1' },
+      jsonData: { kind: 'Deployment', spec: { selector: { matchLabels: { app: 'reviews' } } } },
+    };
+    render(column('headlamp-workloads').render(workload));
+    expect(screen.queryByText('Ambient, no ztunnel')).toBeNull();
+    expect(screen.getByText('—')).toBeTruthy();
   });
 });

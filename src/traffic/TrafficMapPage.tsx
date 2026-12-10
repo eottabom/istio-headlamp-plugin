@@ -9,12 +9,14 @@ import {
   Loader,
   NamespacesAutocomplete,
   SectionBox,
+  SectionHeader,
 } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import {
   Alert,
   Box,
   Breadcrumbs,
   Button,
+  ButtonBase,
   Chip,
   CircularProgress,
   Link,
@@ -36,7 +38,7 @@ import {
   useReactFlow,
 } from '@xyflow/react';
 import reactFlowCss from '@xyflow/react/dist/base.css?inline';
-import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Link as RouterLink, useHistory, useLocation } from 'react-router-dom';
 import { PrometheusState, usePrometheus } from '../lib/prometheus';
@@ -93,12 +95,20 @@ import {
   TrafficNodeView,
 } from './elements';
 import { HistoryChart } from './HistoryCharts';
-import { EdgeDetails, NodeDetails, useDetailsActivity, Workloads } from './TrafficDetails';
+import {
+  closeDetails,
+  EdgeDetails,
+  NodeDetails,
+  useDetailsActivity,
+  Workloads,
+} from './TrafficDetails';
 import { useTrafficData } from './useTrafficData';
 import { useTrafficHistory } from './useTrafficHistory';
 
 const nodeTypes = { traffic: TrafficNodeView, group: NamespaceGroup };
 const edgeTypes = { traffic: TrafficEdgeView };
+/** The height of each map when several clusters are selected. */
+const MULTI_HEIGHT = '80vh';
 const GROUP_BY: [GroupBy, string][] = [
   ['namespace', 'Namespace'],
   ['workload', 'Workload'],
@@ -242,7 +252,7 @@ function PrometheusStatus({ prom }: { prom: PrometheusState }) {
       ? `${MISSING_TEXT[prom.state]} Tried: ${searchText(prom.search)}; shown: ${source(prom)}.`
       : `${MISSING_TEXT[prom.state]} Tried: ${source(prom)}.`;
   return (
-    <SectionBox title="Traffic Map">
+    <SectionBox>
       <Alert severity={prom.state === 'forbidden' || prom.state === 'invalid' ? 'error' : 'info'}>
         {text} {settingLink}
       </Alert>
@@ -277,17 +287,19 @@ function SourceInfo({ prom, ms }: { prom: PrometheusState; ms?: number }) {
 }
 
 /**
- * The Deployments, StatefulSets and DaemonSets of one selected namespace, by `ns/name`,
- * for the kind shown above a workload's name.
+ * The Deployments, StatefulSets and DaemonSets of one selected namespace in `cluster`,
+ * by `ns/name`, for the kind shown above a workload's name.
  */
 function WorkloadObjects(props: {
+  cluster: string;
   namespace: string;
   onChange: (namespace: string, objects: Workloads) => void;
 }) {
-  const { namespace, onChange } = props;
-  const [deployments] = useCoveredList(K8s.ResourceClasses.Deployment, { namespace }).query;
-  const [statefulSets] = useCoveredList(K8s.ResourceClasses.StatefulSet, { namespace }).query;
-  const [daemonSets] = useCoveredList(K8s.ResourceClasses.DaemonSet, { namespace }).query;
+  const { cluster, namespace, onChange } = props;
+  const scope = { namespace, cluster };
+  const [deployments] = useCoveredList(K8s.ResourceClasses.Deployment, scope).query;
+  const [statefulSets] = useCoveredList(K8s.ResourceClasses.StatefulSet, scope).query;
+  const [daemonSets] = useCoveredList(K8s.ResourceClasses.DaemonSet, scope).query;
   useEffect(() => {
     const objects: Workloads = new Map();
     for (const o of [...(deployments ?? []), ...(statefulSets ?? []), ...(daemonSets ?? [])]) {
@@ -403,19 +415,164 @@ function Centered({ children }: { children: ReactNode }) {
   );
 }
 
-function TrafficCanvas() {
-  useMapCss();
+/** What the toolbar sets, for every cluster's map. */
+interface MapSettings {
+  shown: Set<EdgeKind>;
+  groupBy: GroupBy;
+  fold: boolean;
+  hideSmall: boolean;
+  rateWindow: Window;
+  /** Counts the clicks on Refresh: each map reads again when it changes. */
+  refreshes: number;
+}
+
+/** How a map's read is going, for the toolbar's Refresh button. */
+interface MapStatus {
+  ready: boolean;
+  loading: boolean;
+}
+
+/**
+ * The toolbar of the page, shared by every cluster's map: the namespaces are
+ * Headlamp's filter, so the rest is shared too.
+ */
+function MapToolbar(props: {
+  settings: MapSettings;
+  loading: boolean;
+  onGroupBy: (g: GroupBy) => void;
+  onFlip: (k: EdgeKind) => void;
+  onFold: () => void;
+  onHideSmall: () => void;
+  onWindow: (w: Window) => void;
+  onRefresh: () => void;
+}) {
+  const { settings, loading } = props;
+  return (
+    // Kept in view while the page scrolls down to another cluster's map.
+    <Box
+      padding={2}
+      pb={1}
+      display="flex"
+      gap={1}
+      alignItems="center"
+      flexWrap="wrap"
+      sx={{
+        // Not on a phone, where it wraps to four rows and would take a third of the screen.
+        position: { xs: 'static', sm: 'sticky' },
+        top: 0,
+        // Above the maps, under Headlamp's side panels (4 and up).
+        zIndex: 2,
+        bgcolor: 'background.default',
+      }}
+    >
+      <NamespacesAutocomplete />
+      <Box sx={{ fontSize: '14px', marginLeft: 1 }}>Group By</Box>
+      <ChipGroup>
+        {GROUP_BY.map(([g, label]) => (
+          <ChipToggle
+            key={g}
+            label={label}
+            active={settings.groupBy === g}
+            onClick={() => props.onGroupBy(g)}
+          />
+        ))}
+      </ChipGroup>
+      <ChipGroup>
+        {EDGE_KINDS.map(k => (
+          <ChipToggle
+            key={k}
+            label={EDGE_TEXT[k]}
+            active={settings.shown.has(k)}
+            onClick={() => props.onFlip(k)}
+          />
+        ))}
+      </ChipGroup>
+      <ChipGroup>
+        <ChipToggle
+          label={`Fold > ${FOLD_OVER} peers`}
+          active={settings.fold}
+          onClick={props.onFold}
+        />
+        <ChipToggle
+          label={`Hide < ${MIN_SHARE * 100}%`}
+          active={settings.hideSmall}
+          onClick={props.onHideSmall}
+        />
+      </ChipGroup>
+      <WindowChip value={settings.rateWindow} onChange={props.onWindow} />
+      <Button
+        size="small"
+        disabled={loading}
+        startIcon={
+          loading ? <CircularProgress size={14} color="inherit" /> : <Icon icon="mdi:refresh" />
+        }
+        onClick={props.onRefresh}
+      >
+        Refresh
+      </Button>
+    </Box>
+  );
+}
+
+/**
+ * A cluster's section when several are selected: a frame titled by the cluster, whose
+ * title folds the map away (not drawn nor read) and back.
+ */
+function ClusterFrame(props: {
+  cluster: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const { cluster, open } = props;
+  return (
+    <Box
+      sx={{ mx: 2, mb: 2, border: 1, borderColor: 'divider', borderRadius: 1, overflow: 'hidden' }}
+    >
+      <Typography variant="h6" component="h2" sx={{ m: 0 }}>
+        <Tooltip
+          title={open ? 'Fold this map' : 'Show this map'}
+          placement="bottom-start"
+          describeChild
+        >
+          <ButtonBase
+            onClick={props.onToggle}
+            aria-expanded={open}
+            sx={{
+              width: '100%',
+              justifyContent: 'flex-start',
+              gap: 1,
+              px: 2,
+              py: 1,
+              font: 'inherit',
+              borderBottom: open ? 1 : 0,
+              borderColor: 'divider',
+              '&:hover': { bgcolor: 'action.hover' },
+            }}
+          >
+            <Icon icon={open ? 'mdi:chevron-down' : 'mdi:chevron-right'} />
+            {cluster}
+          </ButtonBase>
+        </Tooltip>
+      </Typography>
+      {open && props.children}
+    </Box>
+  );
+}
+
+/** The map of one cluster: its own Prometheus, query, lists and side panel. */
+function TrafficCanvas(props: {
+  cluster: string;
+  multi: boolean;
+  settings: MapSettings;
+  onStatus: (cluster: string, status: MapStatus) => void;
+}) {
+  const { cluster, multi, settings, onStatus } = props;
+  const { shown, groupBy, fold, hideSmall, rateWindow } = settings;
   const theme = useTheme();
   const flow = useReactFlow();
-  const prom = usePrometheus();
+  const prom = usePrometheus(cluster);
   const [namespaces, setNamespaces] = useSelectedNamespaces();
-  const [shown, setShown] = useState(new Set<EdgeKind>(EDGE_KINDS));
-  const [rateWindow, setRateWindow] = useState<Window>(DEFAULT_WINDOW);
-  // Null until the viewer picks one; the default follows the selection.
-  const [pickedGroupBy, setGroupBy] = useState<GroupBy | null>(null);
-  const groupBy = pickedGroupBy ?? defaultGroupBy(namespaces);
-  const [fold, setFold] = useState(true);
-  const [hideSmall, setHideSmall] = useState(false);
   // Fold nodes opened by a double-click, until the namespaces change.
   const [unfolded, setUnfolded] = useState(new Set<string>());
   const [selected, setSelected] = useState<string | null>(null);
@@ -439,11 +596,18 @@ function TrafficCanvas() {
     [namespaces, shown, groupBy, fold, unfolded, hideSmall]
   );
   const traffic = useTrafficData(
+    cluster,
     prom.state === 'ok' ? proxyPath(prom.endpoint) : null,
     levelOf(view),
     namespaces,
     rateWindow
   );
+  useEffect(() => {
+    if (settings.refreshes) traffic.refresh();
+  }, [settings.refreshes]);
+  const ready = prom.state === 'ok';
+  const loading = traffic.status === 'loading';
+  useEffect(() => onStatus(cluster, { ready, loading }), [ready, loading]);
 
   useEffect(() => {
     setSelected(null);
@@ -475,6 +639,7 @@ function TrafficCanvas() {
   });
   const edgeQuery = from && to ? flowHistoryQuery(from, to) : null;
   const history = useTrafficHistory(
+    cluster,
     prom.state === 'ok' ? proxyPath(prom.endpoint) : null,
     target ? historyQuery(target) : edgeQuery
   );
@@ -492,6 +657,7 @@ function TrafficCanvas() {
   const now = (rows: { kind: EdgeKind; rate: number }[]) =>
     traffic.at ? { at: traffic.at.getTime(), rates: bySecurity(rows) } : undefined;
   useDetailsActivity(
+    cluster,
     selectedNode && nodeRates
       ? {
           title: selectedNode.name,
@@ -499,6 +665,7 @@ function TrafficCanvas() {
             <NodeDetails
               node={selectedNode}
               traffic={nodeRates}
+              cluster={cluster}
               workloads={workloads}
               onOpenNamespace={ns => setNamespaces([ns])}
               onUnfold={unfold}
@@ -528,6 +695,7 @@ function TrafficCanvas() {
             <EdgeDetails
               edge={edge}
               rows={edgeFlows(traffic.flows, view, graph, edge)}
+              cluster={cluster}
               workloads={workloads}
               history={
                 edgeQuery ? (
@@ -554,14 +722,10 @@ function TrafficCanvas() {
     return () => clearTimeout(t);
   }, [key]);
 
-  if (prom.state !== 'ok') return <PrometheusStatus prom={prom} />;
+  if (prom.state !== 'ok') {
+    return <PrometheusStatus prom={prom} />;
+  }
 
-  const flip = (k: EdgeKind) =>
-    setShown(prev => {
-      const next = new Set(prev);
-      if (!next.delete(k)) next.add(k);
-      return next;
-    });
   const selectedName = selectedNode?.name;
   const nsText = `Namespace${namespaces.length > 1 ? 's' : ''} ${namespaces.join(', ')}`;
   const home = () => {
@@ -570,75 +734,23 @@ function TrafficCanvas() {
   };
 
   return (
-    // The Map's frame: the whole page, toolbar on top, canvas below.
+    // The canvas: under the toolbar, the rest of the page or a fixed height per cluster.
     <Box
       className="istio-traffic-map"
-      sx={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#00000002' }}
+      sx={{
+        display: 'flex',
+        flexDirection: 'column',
+        ...(multi ? { height: MULTI_HEIGHT, flexShrink: 0 } : { flexGrow: 1, minHeight: 0 }),
+      }}
     >
       {namespaces.map(ns => (
         <WorkloadObjects
           key={ns}
+          cluster={cluster}
           namespace={ns}
           onChange={(n, o) => setObjectsByNs(prev => ({ ...prev, [n]: o }))}
         />
       ))}
-      <Box padding={2} pb={0} mb={1} display="flex" gap={1} alignItems="center" flexWrap="wrap">
-        <NamespacesAutocomplete />
-        <Box sx={{ fontSize: '14px', marginLeft: 1 }}>Group By</Box>
-        <ChipGroup>
-          {GROUP_BY.map(([g, label]) => (
-            <ChipToggle
-              key={g}
-              label={label}
-              active={groupBy === g}
-              onClick={() => setGroupBy(g)}
-            />
-          ))}
-        </ChipGroup>
-        <ChipGroup>
-          {EDGE_KINDS.map(k => (
-            <ChipToggle
-              key={k}
-              label={EDGE_TEXT[k]}
-              active={shown.has(k)}
-              onClick={() => flip(k)}
-            />
-          ))}
-        </ChipGroup>
-        <ChipGroup>
-          <ChipToggle
-            label={`Fold > ${FOLD_OVER} peers`}
-            active={fold}
-            onClick={() => setFold(v => !v)}
-          />
-          <ChipToggle
-            label={`Hide < ${MIN_SHARE * 100}%`}
-            active={hideSmall}
-            onClick={() => setHideSmall(v => !v)}
-          />
-        </ChipGroup>
-        <WindowChip value={rateWindow} onChange={setRateWindow} />
-        <Button
-          size="small"
-          disabled={traffic.status === 'loading'}
-          startIcon={
-            traffic.status === 'loading' ? (
-              <CircularProgress size={14} color="inherit" />
-            ) : (
-              <Icon icon="mdi:refresh" />
-            )
-          }
-          onClick={traffic.refresh}
-        >
-          Refresh
-        </Button>
-        {traffic.at && (
-          <Typography variant="caption" sx={{ opacity: 0.8 }}>
-            Updated {traffic.at.toLocaleTimeString()}
-          </Typography>
-        )}
-        <SourceInfo prom={prom} ms={traffic.ms} />
-      </Box>
       <Box sx={{ flexGrow: 1, position: 'relative' }}>
         <ReactFlow
           nodes={nodes}
@@ -696,6 +808,16 @@ function TrafficCanvas() {
               {selectedName && <Typography>{selectedName}</Typography>}
             </Breadcrumbs>
           </Panel>
+          <Panel position="top-right">
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+              {traffic.at && (
+                <Typography variant="caption" sx={{ opacity: 0.8 }}>
+                  Updated {traffic.at.toLocaleTimeString()}
+                </Typography>
+              )}
+              <SourceInfo prom={prom} ms={traffic.ms} />
+            </Box>
+          </Panel>
           <Panel position="bottom-right">
             <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 1 }}>
               <HiddenFlows hidden={graph.hidden} />
@@ -723,12 +845,104 @@ function TrafficCanvas() {
   );
 }
 
+/**
+ * One map per selected cluster, as Mesh Overview does: each cluster has its own
+ * Prometheus, and the same `namespace/name` there is another workload. With several,
+ * each cluster gets a section titled by its name, and a drawn map a fixed height. The
+ * toolbar above them sets them all.
+ */
 export function TrafficMapPage() {
+  useMapCss();
+  const clusters = K8s.useSelectedClusters();
+  const multi = clusters.length > 1;
+  const [namespaces] = useSelectedNamespaces();
+  const [shown, setShown] = useState(new Set<EdgeKind>(EDGE_KINDS));
+  const [rateWindow, setRateWindow] = useState<Window>(DEFAULT_WINDOW);
+  // Null until the viewer picks one; the default follows the selection.
+  const [pickedGroupBy, setGroupBy] = useState<GroupBy | null>(null);
+  const [fold, setFold] = useState(true);
+  const [hideSmall, setHideSmall] = useState(false);
+  const [refreshes, setRefreshes] = useState(0);
+  const [status, setStatus] = useState<Record<string, MapStatus>>({});
+  const onStatus = useCallback(
+    (cluster: string, s: MapStatus) => setStatus(prev => ({ ...prev, [cluster]: s })),
+    []
+  );
+  const settings: MapSettings = {
+    shown,
+    groupBy: pickedGroupBy ?? defaultGroupBy(namespaces),
+    fold,
+    hideSmall,
+    rateWindow,
+    refreshes,
+  };
+  // Maps folded away by their title, which are then not drawn nor read.
+  const [folded, setFolded] = useState(new Set<string>());
+  const toggle = (cluster: string) => {
+    const fold = !folded.has(cluster);
+    // A folded map's panel would show a selection no longer drawn.
+    if (fold) closeDetails(cluster);
+    setFolded(prev => {
+      const next = new Set(prev);
+      if (fold) next.add(cluster);
+      else next.delete(cluster);
+      return next;
+    });
+  };
+  // A folded map keeps the status it last had: the toolbar stays while all are folded.
+  const ready = clusters.some(c => status[c]?.ready);
+  const loading = clusters.some(c => !folded.has(c) && status[c]?.loading);
+  const flip = (k: EdgeKind) =>
+    setShown(prev => {
+      const next = new Set(prev);
+      if (!next.delete(k)) next.add(k);
+      return next;
+    });
+  const canvas = (cluster: string) => (
+    <ReactFlowProvider>
+      <TrafficCanvas cluster={cluster} multi={multi} settings={settings} onStatus={onStatus} />
+    </ReactFlowProvider>
+  );
+
   return (
     <MapTheme>
-      <ReactFlowProvider>
-        <TrafficCanvas />
-      </ReactFlowProvider>
+      <Box
+        sx={{
+          display: 'flex',
+          flexDirection: 'column',
+          height: multi ? undefined : '100%',
+          background: '#00000002',
+        }}
+      >
+        <SectionHeader title="Traffic Map" />
+        {/* Nothing to set while no map has a Prometheus to read. */}
+        {ready && (
+          <MapToolbar
+            settings={settings}
+            loading={loading}
+            onGroupBy={setGroupBy}
+            onFlip={flip}
+            onFold={() => setFold(v => !v)}
+            onHideSmall={() => setHideSmall(v => !v)}
+            onWindow={setRateWindow}
+            onRefresh={() => setRefreshes(n => n + 1)}
+          />
+        )}
+        {multi ? (
+          clusters.map(cluster => (
+            <ClusterFrame
+              key={cluster}
+              cluster={cluster}
+              open={!folded.has(cluster)}
+              onToggle={() => toggle(cluster)}
+            >
+              {canvas(cluster)}
+            </ClusterFrame>
+          ))
+        ) : (
+          <Fragment key={clusters[0] ?? ''}>{canvas(clusters[0] ?? '')}</Fragment>
+        )}
+      </Box>
     </MapTheme>
   );
 }

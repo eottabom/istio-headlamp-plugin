@@ -1,4 +1,3 @@
-import { Utils } from '@kinvolk/headlamp-plugin/lib';
 import { useEffect, useState } from 'react';
 import { promRangeQuery } from '../lib/prometheus';
 import { History, historyFromResult } from '../lib/trafficParse';
@@ -10,15 +9,18 @@ export type TrafficHistory =
   | { status: 'error'; error: string };
 
 /**
- * The last 24 h of the selected node or edge: one range query (from historyQuery or
- * flowHistoryQuery) when it is selected, none before. A selection read again within a
- * minute reuses the last answer.
+ * The last 24 h of the selected node or edge in `cluster`: one range query (from
+ * historyQuery or flowHistoryQuery) when it is selected, none before. A selection read
+ * again within a minute reuses the last answer.
  */
 const cache = new Map<string, { at: number; history: History }>();
 const CACHE_MS = 60_000;
 
-export function useTrafficHistory(prefix: string | null, query: string | null): TrafficHistory {
-  const cluster = Utils.getCluster() ?? '';
+export function useTrafficHistory(
+  cluster: string,
+  prefix: string | null,
+  query: string | null
+): TrafficHistory {
   const key = query ? `${cluster}|${prefix}|${query}` : '';
   const [state, setState] = useState<{ key: string; value: TrafficHistory } | null>(null);
 

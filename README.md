@@ -223,12 +223,15 @@ each cluster, it uses, in this order:
 
 A service is used only once a query shows it has the byte metrics the map reads.
 The Prometheus plugin's address and up to six services found are checked
-together, and the first in that order wins. The info icon next to Refresh says
-which service the map reads and why, and names the others with Istio metrics, as
-a team's own Prometheus may hold part of the traffic only. When none works, the
+together, and the first in that order wins. The info icon at the top right of the
+map says which service the map reads and why, and names the others with Istio
+metrics, as a team's own Prometheus may hold part of the traffic only. When none works, the
 map says what it tried. A service found is kept for the session, until a query
 to it fails; after a failure, opening the map again looks again. A refresh costs
 one query, aggregated in Prometheus; nothing refreshes by itself.
+
+With several clusters selected, each gets its own map, Prometheus and side panel;
+clicking a cluster's name folds its map and stops its reads.
 
 The map opens on the traffic between namespaces. Selecting namespaces, or
 double-clicking one, shows their workloads and the workloads they talk to.

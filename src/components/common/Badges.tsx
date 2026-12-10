@@ -27,15 +27,13 @@ const MESH_STYLE: Record<
 /** Compact indicator of how a workload or namespace participates in the mesh. */
 export function MeshBadge({ state }: { state: MeshState }) {
   const style = MESH_STYLE[state.mode];
-  const { label, warning } = meshBadgeText(state, style.label);
+  const { label, tone } = meshBadgeText(state, style.label);
   return (
     <Tooltip title={state.reason}>
       <Chip
         size="small"
-        // Still sidecar, but new pods are rejected; not captured by ztunnel as
-        // asked; or redirected to a missing ztunnel: the reason says why.
-        // A pod starting or finished is a normal state, not an unknown one.
-        color={warning ? 'warning' : state.notStarted || state.finished ? 'default' : style.color}
+        // The reason says why a badge warns.
+        color={tone === 'warning' ? 'warning' : tone === 'plain' ? 'default' : style.color}
         variant={state.mode === 'out-of-mesh' || state.mode === 'infra' ? 'outlined' : 'filled'}
         icon={<Icon icon={style.icon} width={16} />}
         label={label}

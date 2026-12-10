@@ -39,13 +39,13 @@ export const AllMeshStates: StoryObj<typeof MeshBadge> = {
             'out-of-mesh',
             'istio-cni redirected this pod to ztunnel, but no ztunnel has accepted it yet'
           ),
-          ambientCapture: 'pending',
+          note: 'ambient-pending',
         }}
       />
       <MeshBadge
         state={{
           ...state('out-of-mesh', 'istio-cni has not marked this pod enrolled in ambient'),
-          ambientCapture: 'none',
+          note: 'not-captured',
         }}
       />
       <MeshBadge state={state('unknown', 'pod not loaded')} />

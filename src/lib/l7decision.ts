@@ -798,19 +798,15 @@ function countPods(
       counts.envoyPods++;
     } else if (state.mode === 'ambient') {
       counts.ambientPods++;
-    } else if (
-      state.ambientCapture === 'none' &&
-      !inputs.ambientEnabled &&
-      !inputs.ambientUnknown
-    ) {
+    } else if (state.note === 'not-captured' && !inputs.ambientEnabled && !inputs.ambientUnknown) {
       // Meant for ambient but unmarked, and no ztunnel runs to capture it. A
       // pending one is redirected, so its connections fail instead.
       counts.outsidePods++;
-    } else if (state.ambientCapture) {
+    } else if (state.note === 'ambient-pending' || state.note === 'not-captured') {
       // Meant for ambient, but istio-cni has not captured it (yet): whether
       // this policy reaches it is open.
       counts.unenrolled++;
-    } else if (state.notStarted && state.mode === 'unknown') {
+    } else if (state.note === 'not-started' && state.mode === 'unknown') {
       // Meant for ambient, and istio-cni marks a Pod once its network is set up.
       counts.starting++;
     } else if (state.mode === 'unknown') {

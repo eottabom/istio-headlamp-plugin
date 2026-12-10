@@ -6,7 +6,7 @@ import { useMemo } from 'react';
 import { EnumChip, MeshBadge } from '../components/common/Badges';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { isIncomplete } from '../lib/access';
-import { useMeshStatus } from '../lib/detect';
+import { useMeshStatus, useZtunnelPresence } from '../lib/detect';
 import { hostMatchesService } from '../lib/host';
 import { useSidecarInjectors } from '../lib/injection';
 import {
@@ -19,6 +19,7 @@ import {
 import { waypointClassOf } from '../lib/l7decision';
 import { NO_OBJECT, REVISION, SIDECAR_INJECTION, USE_WAYPOINT } from '../lib/labels';
 import {
+  ambientCaptureOf,
   namespaceMeshState,
   namespaceOf,
   podMeshState,
@@ -31,6 +32,7 @@ import { LIMITED_BY_SETTINGS, limitedOnlyBySettings, ListCoverage } from '../lib
 import { policiesForService, WaypointUse, waypointUse } from '../lib/servicePolicies';
 import { useCoveredList } from '../lib/useReadScope';
 import { waypointBinding } from '../lib/waypointClass';
+import type { ZtunnelPresence } from '../lib/ztunnelPresence';
 import { detailRouteName, IstioObject } from '../resources/base';
 import { DestinationRule, ServiceEntry, VirtualService } from '../resources/networking';
 import { AuthorizationPolicy, PeerAuthentication } from '../resources/security';
@@ -358,6 +360,26 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
 }
 
 export function PodIstioSection({ resource }: { resource: KubeObject }) {
+  // Only a pod istio-cni marked enrolled needs to know whether ztunnel runs.
+  return ambientCaptureOf(resource) === 'enabled' ? (
+    <EnrolledPodIstioSection resource={resource} />
+  ) : (
+    <PodIstioDetails resource={resource} />
+  );
+}
+
+function EnrolledPodIstioSection({ resource }: { resource: KubeObject }) {
+  const ztunnel = useZtunnelPresence(resource.cluster);
+  return <PodIstioDetails resource={resource} ztunnel={ztunnel} />;
+}
+
+function PodIstioDetails({
+  resource,
+  ztunnel,
+}: {
+  resource: KubeObject;
+  ztunnel?: ZtunnelPresence;
+}) {
   const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace, {
     cluster: resource.cluster,
   }).query;
@@ -365,7 +387,7 @@ export function PodIstioSection({ resource }: { resource: KubeObject }) {
   const ns = namespaceOf(resource, namespaces);
   const injectors = useSidecarInjectors(resource.cluster, { podReasons: true });
 
-  const state = podMeshState(resource, ns as any, injectors);
+  const state = podMeshState(resource, ns as any, injectors, ztunnel);
   const waypoint = resolveWaypoint(resource, ns as any);
   const unknown = waypointUnknown(resource, namespaces, ns);
 

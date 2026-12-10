@@ -5,6 +5,7 @@ import {
   InjectorState,
   injectorsUnconfirmed,
   InjectorWebhooks,
+  LabelSelector,
   NamespaceInjector,
   PodInjection,
   podInjection,
@@ -12,6 +13,7 @@ import {
   rejectedPods,
   rejectsPods,
   selectingInjectors,
+  selectorMatches,
   stoppedHow,
   stoppedHowText,
   stoppedInjectorsLeftOpen,
@@ -34,6 +36,8 @@ import {
   USE_WAYPOINT_NAMESPACE,
   WAYPOINT_CONTROLLER_LABEL,
 } from './labels';
+import { podFinished, podNotStarted } from './podPhase';
+import type { ZtunnelPresence } from './ztunnelPresence';
 
 export type MeshMode = 'ambient' | 'sidecar' | 'infra' | 'out-of-mesh' | 'unknown';
 
@@ -43,6 +47,26 @@ export interface MeshState {
   reason: string;
   /** Istio revision, when the namespace or workload pins one. */
   revision?: string;
+  /**
+   * The pod is meant for ambient but ztunnel does not handle it: istio-cni
+   * redirected it and it is `pending` a ztunnel (its connections fail), or
+   * istio-cni has not marked it. On a workload, `none` also stands for a mix
+   * of the two.
+   */
+  ambientCapture?: 'pending' | 'none';
+  /**
+   * The pod is still waiting for its IP: no data plane has taken it yet, and
+   * istio-cni has had no chance to mark it. On a workload, every pod is.
+   */
+  notStarted?: boolean;
+  /** The pod has finished and no longer runs. */
+  finished?: boolean;
+  /**
+   * istio-cni redirected the pod to ztunnel, but no ztunnel DaemonSet was
+   * found in the cluster, or none of its Pods is ready: removing ztunnel
+   * leaves the pod's redirection in place, so its connections fail.
+   */
+  ztunnelMissing?: boolean;
   /** `2/3` when only some of a workload's pods are in this mode. */
   share?: string;
   /**
@@ -95,7 +119,7 @@ export interface MeshState {
   injectorUnchecked?: boolean;
   /**
    * The namespace also carries `dataplane-mode=ambient`, ignored for new pods
-   * because they get a sidecar. Pods without one are still in ambient.
+   * because they get a sidecar. Pods without one can still be captured.
    */
   ambientIgnored?: boolean;
 }
@@ -118,7 +142,8 @@ function annotationsOf(obj: KubeObject | undefined | null): Labels {
  * the ambient label, and istio-cni leaves any pod with a sidecar out of
  * ambient, so new pods get a sidecar: while injection applies, the namespace
  * reads as sidecar and the reason says the ambient label is ignored. Pods
- * without a sidecar are still captured by ztunnel; `podMeshState` says so.
+ * without a sidecar can still be captured by ztunnel; `podMeshState` says
+ * whether istio-cni did.
  * `dataplane-mode=none` likewise only keeps pods out of ambient: with an
  * injection label as well, new pods still get a sidecar.
  */
@@ -386,12 +411,135 @@ function restartClause(
   }
 }
 
-/** The pod opts out of sidecar injection, by annotation or by label. */
-function injectionOptedOut(labels: Labels, annotations: Labels): boolean {
-  return (
-    annotations?.[SIDECAR_INJECT_ANNOTATION] === 'false' ||
-    labels?.[SIDECAR_INJECT_ANNOTATION] === 'false'
-  );
+/**
+ * The pod opts out of sidecar injection. istiod reads the label when the pod
+ * has one, whatever its value, and the annotation only otherwise
+ * (injectRequired, pkg/kube/inject/inject.go). From 1.27 it takes exactly
+ * `false` as opting out; 1.26 and earlier also took other values, such as `no`
+ * or `off`. istiod after 1.32 reads only the label.
+ */
+export function injectionOptedOut(labels: Labels, annotations: Labels): boolean {
+  return injectionValue(labels, annotations) === 'false';
+}
+
+function injectionValue(labels: Labels, annotations: Labels): string | undefined {
+  const label = labels?.[SIDECAR_INJECT_ANNOTATION];
+  return label !== undefined ? label : annotations?.[SIDECAR_INJECT_ANNOTATION];
+}
+
+/**
+ * A condition for an injection value only istiod 1.26 and earlier read as
+ * opting out (any non-empty value but y, yes, true or on); later ones fall back to the
+ * default. Which istiod reads it is not known here, so it stays conditional.
+ */
+export function injectionValueCaveat(labels: Labels, annotations: Labels): string {
+  const value = injectionValue(labels, annotations);
+  if (!value || value === 'true' || value === 'false') return '';
+  if (['y', 'yes', 'true', 'on'].includes(value.toLowerCase())) return '';
+  return `istiod is 1.26 or earlier, which reads ${SIDECAR_INJECT_ANNOTATION}=${value} as opting out`;
+}
+
+/**
+ * A condition for an opt-out read from the annotation alone: istiod after
+ * 1.32 reads only the label (injectRequired on istio main), so there it does
+ * not opt out.
+ */
+export function injectionAnnotationCaveat(labels: Labels, annotations: Labels): string {
+  return labels?.[SIDECAR_INJECT_ANNOTATION] === undefined &&
+    annotations?.[SIDECAR_INJECT_ANNOTATION] === 'false'
+    ? 'istiod is newer than 1.32, which reads only the label'
+    : '';
+}
+
+/**
+ * How far istio-cni has captured a pod for ztunnel, from the annotation it
+ * sets (pkg/config/constants, cni/pkg/util/podutil.go): `enabled` means
+ * captured; `pending` that it redirected the pod but no ztunnel has accepted
+ * it, so its connections fail; anything else that it is not captured.
+ */
+export function ambientCaptureOf(
+  pod: KubeObject | undefined | null
+): 'enabled' | 'pending' | 'none' {
+  const value = annotationsOf(pod)?.[AMBIENT_REDIRECTION];
+  return value === 'enabled' || value === 'pending' ? value : 'none';
+}
+
+/** The injector state the Pod badge reads, as `useSidecarInjectors` returns it. */
+export type InjectorStateLike = InjectorState | null | undefined;
+
+/**
+ * The pod's state by istio-cni's mark. `asked` says what asks for ambient, if
+ * anything; without a mark the pod is in ambient only once istio-cni reaches
+ * it, which it does after the pod's network exists.
+ */
+function ambientByMark(
+  pod: KubeObject,
+  asked?: string,
+  caveat?: string,
+  ztunnel?: ZtunnelPresence
+): MeshState {
+  const start = asked ? `${asked}; ` : '';
+  const tail = caveat ? `; ${caveat}` : '';
+  const value = annotationsOf(pod)?.[AMBIENT_REDIRECTION];
+  switch (ambientCaptureOf(pod)) {
+    case 'enabled':
+      // Uninstalling ztunnel leaves a pod's redirection in place (istio.io,
+      // ambient Helm install, "Uninstall"): istio-cni only drops its
+      // connection to the ztunnel (deleteConn in
+      // cni/pkg/nodeagent/ztunnelserver.go), so nothing answers the traffic
+      // redirected to it.
+      if (ztunnel === 'missing' || ztunnel === 'not-ready') {
+        return {
+          mode: 'ambient',
+          ztunnelMissing: true,
+          reason: `${start}istio-cni redirected this pod to ztunnel (${AMBIENT_REDIRECTION}=enabled), but ${
+            ztunnel === 'missing'
+              ? 'no ztunnel DaemonSet was found in the cluster'
+              : 'the ztunnel DaemonSet reports no ready Pod'
+          }, so its connections fail if no ztunnel runs on its node (removing ztunnel leaves the redirection in place)${tail}`,
+        };
+      }
+      // From 1.25 istio-cni writes `enabled` once a ztunnel accepted the pod;
+      // before, also when none did (ErrPartialAdd in
+      // cni/pkg/nodeagent/server.go at 1.24.0).
+      return {
+        mode: 'ambient',
+        reason: `${start}istio-cni enrolled this pod in ambient (${AMBIENT_REDIRECTION}=enabled) once a ztunnel accepted it, so ztunnel captures it (on Istio 1.24 and earlier, also set when no ztunnel took it)${
+          ztunnel === 'unknown'
+            ? '; whether a ztunnel still runs could not be checked'
+            : ztunnel === 'checking'
+            ? '; whether a ztunnel still runs is still being checked'
+            : ''
+        }${tail}`,
+      };
+    case 'pending':
+      return {
+        mode: 'out-of-mesh',
+        ambientCapture: 'pending',
+        reason: `${start}istio-cni redirected this pod to ztunnel, but no ztunnel has accepted it yet (${AMBIENT_REDIRECTION}=pending), so ${
+          podNotStarted(pod) ? 'it cannot start' : 'its connections fail'
+        } until one does (is ztunnel running on its node?)${tail}`,
+      };
+    default:
+      if (podNotStarted(pod)) {
+        return {
+          mode: 'unknown',
+          notStarted: true,
+          reason: `${start}this pod has not started yet; istio-cni marks it once its network is set up, if istio-cni runs on its node${tail}`,
+        };
+      }
+      return {
+        mode: 'out-of-mesh',
+        ambientCapture: 'none',
+        reason: `${asked ? `${asked}, but ` : ''}${
+          // Istio 1.21 and earlier took this value, set by users, as an opt-out
+          // (pkg/config/constants); later istio-cni replaces it on capture.
+          value === 'disabled'
+            ? `the pod is annotated ${AMBIENT_REDIRECTION}=disabled, so ztunnel does not capture it (an opt-out on Istio 1.21 and earlier; on later ones, is istio-cni running on its node?)`
+            : `istio-cni has not marked this pod enrolled in ambient (${AMBIENT_REDIRECTION}), so ztunnel does not capture it (is istio-cni running on its node? is the namespace in istio-cni's excluded namespaces? on Istio 1.22 to 1.24, which do not retry it, did writing the mark fail?)`
+        }${tail}`,
+      };
+  }
 }
 
 /**
@@ -416,13 +564,38 @@ export function proxyContainer(pod: KubeObject): { name?: string; image?: string
 export function podMeshState(
   pod: KubeObject | undefined | null,
   namespace?: KubeObject | null,
-  injectors?: InjectorState | null
+  injectors?: InjectorState | null,
+  ztunnel?: ZtunnelPresence
+): MeshState {
+  const state = podMeshStateOf(pod, namespace, injectors, ztunnel);
+  // A pod out of the mesh that has not started is named so, as the Traffic
+  // Map does; the reason still says why it stays out.
+  return pod && state.mode === 'out-of-mesh' && !state.ambientCapture && podNotStarted(pod)
+    ? { ...state, notStarted: true }
+    : state;
+}
+
+function podMeshStateOf(
+  pod: KubeObject | undefined | null,
+  namespace?: KubeObject | null,
+  injectors?: InjectorState | null,
+  ztunnel?: ZtunnelPresence
 ): MeshState {
   if (!pod) return { mode: 'unknown', reason: 'pod not loaded' };
 
   const infra = istioInfraRole(pod);
   if (infra) {
     return { mode: 'infra', reason: `${infra}, part of the Istio data plane` };
+  }
+
+  // Finished pods no longer run, so no data plane captures them, sidecar or
+  // ambient; istio-cni also drops its mark (cni/pkg/nodeagent/informers.go).
+  if (podFinished(pod)) {
+    return {
+      mode: 'out-of-mesh',
+      finished: true,
+      reason: 'this pod has finished and no longer runs',
+    };
   }
 
   const hasProxy = !!proxyContainer(pod);
@@ -435,6 +608,16 @@ export function podMeshState(
 
   const podDataplane = labels[DATAPLANE_MODE];
   if (podDataplane === 'none') {
+    // istio-cni drops the mark once it removes the pod from ambient
+    // (cni/pkg/nodeagent/informers.go); until then the pod is still captured.
+    if (ambientCaptureOf(pod) !== 'none') {
+      return ambientByMark(
+        pod,
+        `pod labelled ${DATAPLANE_MODE}=none (opted out), but istio-cni has not removed it from ambient yet`,
+        undefined,
+        ztunnel
+      );
+    }
     return { mode: 'out-of-mesh', reason: `pod labelled ${DATAPLANE_MODE}=none (opted out)` };
   }
   // Neither data plane reaches these: istio-cni cannot redirect a network
@@ -445,18 +628,25 @@ export function podMeshState(
       reason: 'host-network pods are never captured by ztunnel, and the injector skips them',
     };
   }
-  if (podDataplane === 'ambient') {
-    return { mode: 'ambient', reason: `pod labelled ${DATAPLANE_MODE}=ambient` };
-  }
+  const podAsked =
+    podDataplane === 'ambient' ? `pod labelled ${DATAPLANE_MODE}=ambient` : undefined;
 
   const nsState = namespaceMeshState(namespace, injectors);
+  // istio-cni's mark is set whatever the labels say (its enablement selectors
+  // may select the pod), so it decides wherever the pod has not opted out.
+  const marked = ambientCaptureOf(pod) !== 'none';
   if (nsState.mode === 'unknown') {
-    // The pod itself said nothing and the namespace is unreadable, so the only
-    // honest answer is that we do not know.
-    return { mode: 'unknown', reason: nsState.reason };
+    if (podAsked || marked) return ambientByMark(pod, podAsked, undefined, ztunnel);
+    if (podNotStarted(pod)) return { mode: 'unknown', reason: nsState.reason };
+    // No sidecar and no mark: neither data plane has it now, whatever the
+    // namespace asks; only what a restart would do stays open.
+    return {
+      mode: 'out-of-mesh',
+      reason: `this pod has no sidecar and istio-cni has not marked it enrolled in ambient, so no data plane captures it now (unless, on Istio 1.22 to 1.24, writing the mark failed). What a restart does is unknown: ${nsState.reason}`,
+    };
   }
   if (nsState.mode === 'ambient') {
-    return { mode: 'ambient', reason: nsState.reason };
+    return ambientByMark(pod, podAsked ?? nsState.reason, undefined, ztunnel);
   }
   // Both labels: istio-cni only leaves out pods that have a sidecar, so one
   // without is eligible for ambient, even though new pods in the namespace get
@@ -473,33 +663,48 @@ export function podMeshState(
   // The API server reads only labels; the annotation is read by istiod,
   // which is not reached when its webhook fails.
   const optedOut = injectionOptedOut(labels, annotations);
-  const optOut = `${SIDECAR_INJECT_ANNOTATION}=false`;
-  if (nsState.ambientIgnored) {
+  // Only istiod reads the value, so this goes only where a restart reaches a
+  // running one and would inject, not beside a webhook outcome (restartReason).
+  const caveat = injectionValueCaveat(labels, annotations);
+  const unless = caveat ? `, unless ${caveat}` : '';
+  const annotationOnly = injectionAnnotationCaveat(labels, annotations);
+  const optOut = `${SIDECAR_INJECT_ANNOTATION}=false${
+    annotationOnly ? `, unless ${annotationOnly}` : ''
+  }`;
+  // Beside a webhook outcome the API server decides from labels alone, so
+  // which istiod reads the annotation does not matter there.
+  const optOutLabel = `${SIDECAR_INJECT_ANNOTATION}=false`;
+  // A pod captured by ambient in a namespace that asks for a sidecar stays in
+  // ambient until a restart gives it one; one meant for ambient but not
+  // captured stays out of the mesh.
+  if (nsState.ambientIgnored || (nsState.mode === 'sidecar' && (podAsked || marked))) {
     const restart = optedOut
       ? outcome === 'rejected'
-        ? `it opts out of injection (${optOut}), but ${restartReason}`
+        ? `it opts out of injection (${optOutLabel}), but ${restartReason}`
         : `it opts out of injection (${optOut})`
       : nsState.injectorUnverified
-      ? 'a restart injects a sidecar, which takes precedence, only if a sidecar injector selects the namespace (not verified)'
-      : restartReason ?? 'a restart would inject a sidecar, which takes precedence';
-    const start = `namespace labelled ${DATAPLANE_MODE}=ambient and this pod has no sidecar`;
-    return annotations[AMBIENT_REDIRECTION] === 'enabled'
-      ? {
-          mode: 'ambient',
-          reason: `${start}; Istio enrolled it in ambient (${AMBIENT_REDIRECTION}), so ztunnel captures it; ${restart}`,
-        }
-      : {
-          mode: 'out-of-mesh',
-          reason: `${start}, but Istio has not marked it enrolled in ambient (${AMBIENT_REDIRECTION}), so ztunnel does not capture it (is ztunnel running?); ${restart}`,
-        };
+      ? `a restart injects a sidecar, which takes precedence, only if a sidecar injector selects the namespace (not verified)${unless}`
+      : injectors?.loading
+      ? 'whether a restart gives it a sidecar is still being checked'
+      : restartReason ?? `a restart would inject a sidecar, which takes precedence${unless}`;
+    return ambientByMark(
+      pod,
+      podAsked ??
+        (nsState.ambientIgnored
+          ? `namespace labelled ${DATAPLANE_MODE}=ambient and this pod has no sidecar`
+          : undefined),
+      restart,
+      ztunnel
+    );
   }
+  if (podAsked || marked) return ambientByMark(pod, podAsked, undefined, ztunnel);
   if (nsState.mode === 'sidecar') {
     if (optedOut) {
       return {
         mode: 'out-of-mesh',
         reason:
           outcome === 'rejected'
-            ? `injection disabled on the pod (${optOut}), but ${restartReason}`
+            ? `injection disabled on the pod (${optOutLabel}), but ${restartReason}`
             : `injection disabled on the pod (${optOut})`,
       };
     }
@@ -511,10 +716,38 @@ export function podMeshState(
         ? 'namespace labels ask for injection but this pod has no sidecar (restart required? sidecar injector not verified)'
         : restartReason
         ? `namespace enables injection but this pod has no sidecar, and ${restartReason}`
-        : 'namespace enables injection but this pod has no sidecar (restart required?)',
+        : `namespace enables injection but this pod has no sidecar (restart required?${
+            caveat ? ` not if ${caveat}` : ''
+          })`,
     };
   }
   return { mode: 'out-of-mesh', reason: nsState.reason };
+}
+
+/**
+ * What a mesh badge says: its label, from the mode's own one, and whether it
+ * warns (new pods rejected, a pod not captured by ztunnel as asked, or one
+ * redirected to a ztunnel that is missing or has no ready Pod).
+ */
+export function meshBadgeText(
+  state: MeshState,
+  modeLabel: string
+): { label: string; warning: boolean } {
+  const label = state.share
+    ? `${modeLabel} ${state.share}`
+    : state.ambientCapture === 'pending'
+    ? 'Ambient pending'
+    : state.ztunnelMissing
+    ? 'Ambient, no ztunnel'
+    : state.notStarted
+    ? 'Not started'
+    : state.finished
+    ? 'Finished'
+    : modeLabel;
+  return {
+    label,
+    warning: !!(state.injectorStopped || state.ambientCapture || state.ztunnelMissing),
+  };
 }
 
 /**
@@ -547,13 +780,17 @@ export function istioInfraRole(pod: KubeObject | undefined | null): string | und
 /**
  * How a pod is in the mesh, in the Traffic Map's panel, from the pod alone: its Istio
  * role first (a waypoint or a gateway runs an `istio-proxy` container too), then a
- * sidecar, then ambient once Istio has enrolled it.
+ * sidecar, then ambient once Istio has enrolled it: `ambient pending` while it
+ * waits for a ztunnel, `not started` before it has an IP.
  */
 export function podMode(pod: KubeObject): string {
   const infra = istioInfraRole(pod);
   if (infra) return infra;
   if (proxyContainer(pod)) return 'sidecar';
-  if (annotationsOf(pod)?.[AMBIENT_REDIRECTION] === 'enabled') return 'ambient';
+  const capture = ambientCaptureOf(pod);
+  if (capture === 'enabled') return 'ambient';
+  if (capture === 'pending') return 'ambient pending';
+  if (podNotStarted(pod)) return 'not started';
   return 'not in the mesh';
 }
 
@@ -602,16 +839,6 @@ export function resolveWaypoint(
   }
 
   return { source: 'none', disabled: false };
-}
-
-/** Does a label selector (matchLabels only, as Istio uses) match these labels? */
-export function matchLabels(
-  selector: Record<string, string> | undefined,
-  labels: Record<string, string> | undefined
-): boolean {
-  if (!selector || Object.keys(selector).length === 0) return true;
-  if (!labels) return false;
-  return Object.entries(selector).every(([k, v]) => labels[k] === v);
 }
 
 /**
@@ -686,25 +913,36 @@ export function waypointCoverage(
  * mesh any more and would skew the count.
  */
 export function workloadPods(workload: KubeObject, pods: KubeObject[]): KubeObject[] {
-  // shortcut: matchExpressions are ignored, upgrade if a workload needs them to tell its pods apart
-  const selector = (workload.jsonData as any)?.spec?.selector?.matchLabels;
+  const selector: LabelSelector | undefined = (workload.jsonData as any)?.spec?.selector;
   // An empty selector would match every pod; a CronJob has none at all.
-  if (!selector || Object.keys(selector).length === 0) return [];
+  if (
+    !selector ||
+    (Object.keys(selector.matchLabels ?? {}).length === 0 &&
+      (selector.matchExpressions ?? []).length === 0)
+  ) {
+    return [];
+  }
   return pods.filter(pod => {
-    const phase = (pod.jsonData as any)?.status?.phase;
     return (
       // In a multi-cluster view the pod list holds every selected cluster.
       pod.cluster === workload.cluster &&
       pod.metadata.namespace === workload.metadata.namespace &&
-      phase !== 'Succeeded' &&
-      phase !== 'Failed' &&
-      matchLabels(selector, labelsOf(pod))
+      !podFinished(pod) &&
+      selectorMatches(selector, labelsOf(pod))
     );
   });
 }
 
 // When a workload's pods disagree, name the mesh mode some of them are in.
 const MODE_ORDER: MeshMode[] = ['sidecar', 'ambient', 'infra', 'out-of-mesh', 'unknown'];
+
+/** A pod's state without the names that hold only for the pod itself. */
+function withoutLifecycle(state: MeshState): MeshState {
+  const rest = { ...state };
+  delete rest.notStarted;
+  delete rest.finished;
+  return rest;
+}
 
 /**
  * Mesh state of a workload, read from its pods rather than its pod template:
@@ -714,18 +952,72 @@ const MODE_ORDER: MeshMode[] = ['sidecar', 'ambient', 'infra', 'out-of-mesh', 'u
 export function workloadMeshState(
   pods: KubeObject[],
   namespace?: KubeObject | null,
-  injectors?: InjectorState | null
+  injectors?: InjectorState | null,
+  ztunnel?: ZtunnelPresence
 ): MeshState | undefined {
-  const states = pods.map(pod => podMeshState(pod, namespace, injectors));
+  const states = pods.map(pod => podMeshState(pod, namespace, injectors, ztunnel));
   const mode = MODE_ORDER.find(m => states.some(s => s.mode === m));
   if (!mode) return undefined;
 
   const inMode = states.filter(s => s.mode === mode);
   const others = states.filter(s => s.mode !== mode);
-  if (others.length === 0) return inMode[0];
+  // Any pod not captured as its labels ask makes the badge a warning, a
+  // pending one (its connections fail) before an unmarked one.
+  const uncaptured = states.filter(s => s.ambientCapture);
+  const capture = uncaptured.find(s => s.ambientCapture === 'pending') ?? uncaptured[0];
+  const n = states.length;
+  const notCaptured = `${uncaptured.length} of ${n} pods ${
+    uncaptured.length === 1 ? 'is' : 'are'
+  } meant for ambient but not (fully) captured by ztunnel${
+    uncaptured.length === 1 ? '' : ', for example'
+  }: ${capture?.reason}`;
+  // A missing ztunnel turns the badge yellow whichever pod is the example, so
+  // the reason says it first.
+  const stranded = states.filter(s => s.ztunnelMissing).length;
+  const strandedLead = stranded
+    ? `${stranded} of ${n} pods ${
+        stranded === 1 ? 'is' : 'are'
+      } redirected to ztunnel, but no ztunnel DaemonSet was found or it reports no ready Pod, so ${
+        stranded === 1 ? 'its' : 'their'
+      } connections fail if no ztunnel runs on ${stranded === 1 ? 'its node' : 'their nodes'}; `
+    : '';
+  if (others.length === 0) {
+    if (!capture) {
+      if (n === 1) return inMode[0];
+      // The pod's own reason speaks of "this pod", and a lifecycle name holds
+      // for the workload only when it holds for every pod.
+      const same = states.every(s => s.reason === states[0].reason);
+      const first = withoutLifecycle(inMode[0]);
+      return {
+        ...first,
+        ...(states.every(s => s.notStarted) ? { notStarted: true } : {}),
+        ...(states.every(s => s.finished) ? { finished: true } : {}),
+        ...(stranded ? { ztunnelMissing: true } : {}),
+        reason: same
+          ? `all ${n} pods: ${first.reason}`
+          : `${strandedLead}for example: ${first.reason}`,
+      };
+    }
+    if (n === 1) return capture;
+    return {
+      ...capture,
+      // "Ambient pending" only when every pod is pending.
+      ambientCapture: states.every(s => s.ambientCapture === 'pending') ? 'pending' : 'none',
+      ...(stranded ? { ztunnelMissing: true } : {}),
+      reason: `${strandedLead}${notCaptured}`,
+    };
+  }
+  // The pod that made the badge a warning is the example, or is named first.
+  const example = capture && others.includes(capture) ? capture : others[0];
+  const lead = capture && capture !== example ? `${notCaptured}; ` : '';
+  const first = withoutLifecycle(inMode[0]);
   return {
-    ...inMode[0],
-    share: `${inMode.length}/${states.length}`,
-    reason: `${others.length} of ${states.length} pods differ, for example: ${others[0].reason}`,
+    ...first,
+    ...(capture ? { ambientCapture: capture.ambientCapture } : {}),
+    ...(stranded ? { ztunnelMissing: true } : {}),
+    share: `${inMode.length}/${n}`,
+    reason: `${strandedLead}${lead}${others.length} of ${n} pods ${
+      others.length === 1 ? 'differs' : 'differ, for example'
+    }: ${example.reason}`,
   };
 }

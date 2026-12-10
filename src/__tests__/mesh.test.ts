@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { hostMatchesService, parseHost, serviceFqdn } from '../lib/host';
 import { InjectorState, namespaceInjectors } from '../lib/injectionParse';
 import {
+  ambientCaptureOf,
+  injectionAnnotationCaveat,
+  injectionOptedOut,
+  injectionValueCaveat,
   istioInfraRole,
+  meshBadgeText,
   namespaceMeshState,
   namespaceOf,
   podMeshState,
@@ -424,6 +429,7 @@ describe('namespaceMeshState with the injector webhooks', () => {
     });
     const ns = labelled({ 'istio.io/rev': '1-29' });
     expect(podMeshState(annotated, ns, withStoppedRevision).reason).toBe(
+      // Beside a webhook outcome only labels count, so no istiod condition.
       "injection disabled on the pod (sidecar.istio.io/inject=false), but a restarted pod would be rejected while a sidecar injector's istiod is scaled to zero"
     );
     const labelledOut = asObj({
@@ -730,7 +736,7 @@ describe('namespaceMeshState with the injector webhooks', () => {
         withDefaultTag
       );
       expect(state.mode).toBe('out-of-mesh');
-      expect(state.reason).toContain('has not marked it enrolled in ambient');
+      expect(state.reason).toContain('has not marked this pod enrolled in ambient');
       expect(state.reason).not.toContain('so ztunnel captures it');
     });
 
@@ -808,20 +814,330 @@ describe('namespaceMeshState with the injector webhooks', () => {
   });
 
   describe('pod-level cases around the namespace labels', () => {
-    it('takes a pod’s own ambient label', () => {
-      const pod = asObj({
-        metadata: {
-          name: 'app',
-          namespace: 'apps',
-          labels: { 'istio.io/dataplane-mode': 'ambient' },
-        },
+    const appPod = (labels: Record<string, string>, annotations: Record<string, string> = {}) =>
+      asObj({
+        metadata: { name: 'app', namespace: 'apps', labels, annotations },
         spec: { containers: [] },
       });
-      expect(podMeshState(pod, labelled({})).mode).toBe('ambient');
+    const enrolled = { 'ambient.istio.io/redirection': 'enabled' };
+    const pending = { 'ambient.istio.io/redirection': 'pending' };
+
+    // ztunnel captures only what istio-cni marked; a label alone captures nothing.
+    it('takes a pod’s own ambient label as ambient once istio-cni captured it', () => {
+      const asked = { 'istio.io/dataplane-mode': 'ambient' };
+      expect(podMeshState(appPod(asked, enrolled), labelled({})).mode).toBe('ambient');
+      expect(podMeshState(appPod(asked), labelled({}))).toMatchObject({
+        mode: 'out-of-mesh',
+        ambientCapture: 'none',
+      });
     });
 
-    it('does not guess when the namespace cannot be read', () => {
-      expect(podMeshState(plainPod(), null).mode).toBe('unknown');
+    it('does not call a pod ambient from its namespace label alone', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      expect(podMeshState(appPod({}, enrolled), ambientNs)).toMatchObject({ mode: 'ambient' });
+      const state = podMeshState(appPod({}), ambientNs);
+      expect(state).toMatchObject({ mode: 'out-of-mesh', ambientCapture: 'none' });
+      expect(state.reason).toBe(
+        "namespace labelled istio.io/dataplane-mode=ambient, but istio-cni has not marked this pod enrolled in ambient (ambient.istio.io/redirection), so ztunnel does not capture it (is istio-cni running on its node? is the namespace in istio-cni's excluded namespaces? on Istio 1.22 to 1.24, which do not retry it, did writing the mark fail?)"
+      );
+    });
+
+    // Partly captured: no ztunnel accepted it, so its traffic is held.
+    it('says a pod pending a ztunnel cannot connect', () => {
+      const state = podMeshState(
+        appPod({}, pending),
+        labelled({ 'istio.io/dataplane-mode': 'ambient' })
+      );
+      expect(state).toMatchObject({ mode: 'out-of-mesh', ambientCapture: 'pending' });
+      expect(state.reason).toContain('so its connections fail until one does');
+    });
+
+    // istio-cni marks pods whatever the labels say (its enablement selectors
+    // may pick them), so the mark decides wherever it is present.
+    it('takes istio-cni’s mark whatever the namespace labels say', () => {
+      expect(podMeshState(appPod({}, enrolled), null).mode).toBe('ambient');
+      expect(podMeshState(appPod({}, pending), null)).toMatchObject({
+        mode: 'out-of-mesh',
+        ambientCapture: 'pending',
+      });
+      // No sidecar and no mark: out of the mesh now, whatever the namespace.
+      expect(podMeshState(appPod({}), null)).toMatchObject({ mode: 'out-of-mesh' });
+      expect(podMeshState(appPod({}), null).reason).toContain('What a restart does is unknown');
+      expect(podMeshState(appPod({}, enrolled), labelled({})).mode).toBe('ambient');
+      expect(podMeshState(appPod({}, pending), labelled({}))).toMatchObject({
+        ambientCapture: 'pending',
+      });
+      const injected = podMeshState(
+        appPod({}, enrolled),
+        labelled({ 'istio-injection': 'enabled' }),
+        withDefaultTag
+      );
+      expect(injected.mode).toBe('ambient');
+      expect(injected.reason).toContain('a restart would inject a sidecar, which takes precedence');
+      // A stopped injector's rejection and the pod's own opt-out still show.
+      const optedOut = podMeshState(
+        appPod({ 'sidecar.istio.io/inject': 'false' }, enrolled),
+        labelled({ 'istio-injection': 'enabled' }),
+        withDefaultTag
+      );
+      expect(optedOut.reason).toContain('it opts out of injection');
+      const rejected = podMeshState(
+        appPod({}, enrolled),
+        labelled({ 'istio.io/rev': '1-29' }),
+        withStoppedRevision
+      );
+      expect(rejected.mode).toBe('ambient');
+      expect(rejected.reason).toContain('a restarted pod would be rejected');
+    });
+
+    const withStatus = (
+      status: Record<string, unknown>,
+      annotations: Record<string, string> = {}
+    ) =>
+      asObj({
+        metadata: { name: 'app', namespace: 'apps', labels: {}, annotations },
+        spec: { containers: [] },
+        status,
+      });
+
+    // istio-cni releases finished pods and drops the mark (informers.go).
+    it('does not warn about a finished pod istio-cni released', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      for (const phase of ['Succeeded', 'Failed']) {
+        const state = podMeshState(withStatus({ phase, podIP: '10.0.0.1' }), ambientNs);
+        expect(state.mode).toBe('out-of-mesh');
+        expect(state.ambientCapture).toBeUndefined();
+        expect(state.reason).toContain('has finished');
+      }
+      // A finished pod's sidecar no longer runs either.
+      const sidecarJob = asObj({
+        metadata: { name: 'job', namespace: 'apps' },
+        spec: { containers: [{ name: 'app' }, { name: 'istio-proxy' }] },
+        status: { phase: 'Succeeded' },
+      });
+      expect(podMeshState(sidecarJob, labelled({ 'istio-injection': 'enabled' })).mode).toBe(
+        'out-of-mesh'
+      );
+    });
+
+    // The webhook picks pods by label, so a stopped one rejects them whatever
+    // istiod would make of the value (objectSelector NotIn [false]).
+    it('adds the istiod 1.26 note only when a restart would inject', () => {
+      const no = { 'sidecar.istio.io/inject': 'no' };
+      const injectNs = labelled({ 'istio-injection': 'enabled' });
+      expect(podMeshState(appPod(no), injectNs, withDefaultTag).reason).toContain(
+        'restart required? not if istiod is 1.26 or earlier'
+      );
+      for (const pod of [appPod(no), appPod(no, enrolled)]) {
+        const state = podMeshState(pod, labelled({ 'istio.io/rev': '1-29' }), withStoppedRevision);
+        expect(state.reason).toContain('a restarted pod would be rejected');
+        expect(state.reason).not.toContain('1.26');
+      }
+      expect(podMeshState(appPod(no, enrolled), injectNs, withDefaultTag).reason).toContain(
+        'a restart would inject a sidecar, which takes precedence, unless istiod is 1.26'
+      );
+    });
+
+    it('does not promise a restart outcome while the injectors are still loading', () => {
+      const state = podMeshState(
+        appPod({ 'istio.io/dataplane-mode': 'ambient' }, enrolled),
+        labelled({ 'istio-injection': 'enabled' }),
+        { loading: true, injectors: [] }
+      );
+      expect(state.mode).toBe('ambient');
+      expect(state.reason).toContain('whether a restart gives it a sidecar is still being checked');
+    });
+
+    // istio-cni leaves its mark when ztunnel or istio-cni is removed.
+    // Uninstalling ztunnel leaves the pod's redirection, so it stays in
+    // ambient and its connections fail.
+    it('warns about an enrolled pod when no ztunnel runs', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      const gone = podMeshState(appPod({}, enrolled), ambientNs, null, 'missing');
+      expect(gone).toMatchObject({ mode: 'ambient', ztunnelMissing: true });
+      expect(gone.ambientCapture).toBeUndefined();
+      expect(gone.reason).toContain('no ztunnel DaemonSet was found in the cluster');
+      expect(gone.reason).toContain('its connections fail');
+      expect(meshBadgeText(gone, 'Ambient')).toEqual({
+        label: 'Ambient, no ztunnel',
+        warning: true,
+      });
+      for (const ztunnel of ['found', 'unknown', undefined] as const) {
+        const state = podMeshState(appPod({}, enrolled), ambientNs, null, ztunnel);
+        expect(state.mode).toBe('ambient');
+        expect(state.ztunnelMissing).toBeUndefined();
+        expect(meshBadgeText(state, 'Ambient').warning).toBe(false);
+      }
+      expect(podMeshState(appPod({}, enrolled), ambientNs, null, 'unknown').reason).toContain(
+        'whether a ztunnel still runs could not be checked'
+      );
+      expect(podMeshState(appPod({}, enrolled), ambientNs, null, 'found').reason).not.toContain(
+        'could not be checked'
+      );
+    });
+
+    // istio-cni drops the mark once it takes the pod out; until then ztunnel
+    // still captures it, as the Traffic Map says.
+    it('keeps a pod relabelled none in ambient until istio-cni drops its mark', () => {
+      const optOut = { 'istio.io/dataplane-mode': 'none' };
+      const leaving = podMeshState(appPod(optOut, enrolled), labelled({}));
+      expect(leaving.mode).toBe('ambient');
+      expect(leaving.reason).toContain('istio-cni has not removed it from ambient yet');
+      expect(podMeshState(appPod(optOut), labelled({})).mode).toBe('out-of-mesh');
+    });
+
+    it('warns the same way when no ztunnel Pod is ready', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      const stuck = podMeshState(appPod({}, enrolled), ambientNs, null, 'not-ready');
+      expect(stuck).toMatchObject({ mode: 'ambient', ztunnelMissing: true });
+      expect(stuck.reason).toContain('the ztunnel DaemonSet reports no ready Pod');
+    });
+
+    // Reading is not failing.
+    it('says the ztunnel check is still running while it loads', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      const state = podMeshState(appPod({}, enrolled), ambientNs, null, 'checking');
+      expect(state.reason).toContain('whether a ztunnel still runs is still being checked');
+      expect(state.reason).not.toContain('could not be checked');
+    });
+
+    it('says first that no ztunnel runs when the workload pods differ', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      const sidecar = asObj({
+        metadata: { name: 's', namespace: 'apps', labels: {}, annotations: {} },
+        spec: { containers: [{ name: 'app' }, { name: 'istio-proxy' }] },
+        status: { phase: 'Running', podIP: '10.0.0.3' },
+      });
+      const state = workloadMeshState(
+        [sidecar, sidecar, appPod({}, enrolled)],
+        ambientNs,
+        null,
+        'missing'
+      )!;
+      expect(state).toMatchObject({ mode: 'sidecar', ztunnelMissing: true, share: '2/3' });
+      expect(
+        state.reason.startsWith(
+          '1 of 3 pods is redirected to ztunnel, but no ztunnel DaemonSet was found'
+        )
+      ).toBe(true);
+    });
+
+    it('carries a missing ztunnel to the workload', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      const pods = [appPod({}, enrolled), appPod({}, enrolled)];
+      const state = workloadMeshState(pods, ambientNs, null, 'missing');
+      expect(state).toMatchObject({ mode: 'ambient', ztunnelMissing: true });
+      expect(meshBadgeText(state!, 'Ambient').warning).toBe(true);
+    });
+
+    it('names a workload Not started or Finished only when every pod is', () => {
+      const plain = labelled({});
+      const waiting = withStatus({ phase: 'Pending' });
+      const running = withStatus({ phase: 'Running', podIP: '10.0.0.1' });
+      const mixed = workloadMeshState([running, waiting], plain)!;
+      expect(mixed.mode).toBe('out-of-mesh');
+      expect(mixed.notStarted).toBeUndefined();
+      const all = workloadMeshState([waiting, withStatus({ phase: 'Pending' })], plain)!;
+      expect(all.notStarted).toBe(true);
+      expect(all.reason.startsWith('all 2 pods: ')).toBe(true);
+    });
+
+    // "all N pods" holds only when every pod gives the same reason.
+    it('gives one pod as an example when the reasons differ', () => {
+      const state = workloadMeshState(
+        [appPod({}), appPod({ 'istio.io/dataplane-mode': 'none' })],
+        labelled({})
+      )!;
+      expect(state.mode).toBe('out-of-mesh');
+      expect(state.reason.startsWith('for example: ')).toBe(true);
+    });
+
+    it('names a finished pod, sidecar or not, Finished', () => {
+      const job = asObj({
+        metadata: { name: 'job', namespace: 'apps' },
+        spec: { containers: [{ name: 'app' }, { name: 'istio-proxy' }] },
+        status: { phase: 'Failed' },
+      });
+      const state = podMeshState(job, labelled({ 'istio-injection': 'enabled' }));
+      expect(state).toMatchObject({ mode: 'out-of-mesh', finished: true });
+      expect(meshBadgeText(state, 'Out of mesh').label).toBe('Finished');
+    });
+
+    it('names a pod out of the mesh that has not started Not started, as the Traffic Map does', () => {
+      const state = podMeshState(withStatus({ phase: 'Pending' }), labelled({}));
+      expect(state).toMatchObject({ mode: 'out-of-mesh', notStarted: true });
+      expect(state.ambientCapture).toBeUndefined();
+    });
+
+    // Before 1.25 istio-cni also wrote enabled when no ztunnel took the pod.
+    it('says what enabled meant before Istio 1.25', () => {
+      expect(podMeshState(appPod({}, enrolled), null).reason).toContain(
+        'on Istio 1.24 and earlier, also set when no ztunnel took it'
+      );
+    });
+
+    // A pod istio-cni redirected before its network came up cannot start.
+    it('says a pending pod with no IP yet cannot start', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      const state = podMeshState(withStatus({ phase: 'Pending' }, pending), ambientNs);
+      expect(state).toMatchObject({ mode: 'out-of-mesh', ambientCapture: 'pending' });
+      expect(state.reason).toContain('so it cannot start until one does');
+    });
+
+    // Injection does not look at the ambient label, so a restart takes the pod out.
+    it('says a restart gives a pod labelled for ambient a sidecar', () => {
+      const state = podMeshState(
+        appPod({ 'istio.io/dataplane-mode': 'ambient' }, enrolled),
+        labelled({ 'istio-injection': 'enabled' }),
+        withDefaultTag
+      );
+      expect(state.mode).toBe('ambient');
+      expect(state.reason).toMatch(
+        /^pod labelled istio.io\/dataplane-mode=ambient; .*; a restart would inject a sidecar/
+      );
+    });
+
+    // Istio 1.21 and earlier read this value as an opt-out (pkg/config/constants).
+    it('warns about a pod annotated redirection=disabled, an opt-out only on Istio 1.21', () => {
+      const state = podMeshState(
+        appPod({}, { 'ambient.istio.io/redirection': 'disabled' }),
+        labelled({ 'istio.io/dataplane-mode': 'ambient' })
+      );
+      expect(state.mode).toBe('out-of-mesh');
+      // On 1.22 and later the value means only "not captured".
+      expect(state.ambientCapture).toBe('none');
+      expect(state.reason).toContain('an opt-out on Istio 1.21 and earlier');
+    });
+
+    // istio-cni captures a pod once its network exists.
+    it('does not warn about a pod that has not started yet', () => {
+      const ambientNs = labelled({ 'istio.io/dataplane-mode': 'ambient' });
+      const waiting = podMeshState(withStatus({ phase: 'Pending' }), ambientNs);
+      expect(waiting.mode).toBe('unknown');
+      expect(waiting.ambientCapture).toBeUndefined();
+      expect(waiting.reason).toContain('has not started yet');
+      expect(waiting.notStarted).toBe(true);
+      expect(
+        podMeshState(withStatus({ phase: 'Running', podIP: '10.0.0.1' }), ambientNs)
+      ).toMatchObject({ mode: 'out-of-mesh', ambientCapture: 'none' });
+    });
+
+    // istiod reads the label whenever the pod has one (injectRequired).
+    it('reads the injection label before the annotation', () => {
+      const injectNs = labelled({ 'istio-injection': 'enabled' });
+      const state = podMeshState(
+        appPod({ 'sidecar.istio.io/inject': 'true' }, { 'sidecar.istio.io/inject': 'false' }),
+        injectNs,
+        withDefaultTag
+      );
+      expect(state).toMatchObject({ mode: 'out-of-mesh' });
+      expect(state.reason).toBe(
+        'namespace enables injection but this pod has no sidecar (restart required?)'
+      );
+    });
+
+    it('calls a pod with no sidecar and no mark out of the mesh when the namespace cannot be read', () => {
+      expect(podMeshState(plainPod(), null).mode).toBe('out-of-mesh');
     });
 
     it('leaves an opted-out pod in a sidecar namespace out of the mesh', () => {
@@ -943,6 +1259,103 @@ describe('istioInfraRole', () => {
   });
 });
 
+describe('injectionOptedOut', () => {
+  const key = 'sidecar.istio.io/inject';
+  it('reads the label when present, whatever its value, and the annotation only otherwise', () => {
+    expect(injectionOptedOut({}, { [key]: 'false' })).toBe(true);
+    expect(injectionOptedOut({ [key]: 'false' }, {})).toBe(true);
+    expect(injectionOptedOut({ [key]: 'true' }, { [key]: 'false' })).toBe(false);
+    // An empty or invalid label falls back to the namespace default, not to the annotation.
+    expect(injectionOptedOut({ [key]: '' }, { [key]: 'false' })).toBe(false);
+    expect(injectionOptedOut({ [key]: 'no' }, { [key]: 'false' })).toBe(false);
+    expect(injectionOptedOut({ [key]: 'false' }, { [key]: 'true' })).toBe(true);
+  });
+
+  // istiod 1.26 and earlier took any non-empty value but y, yes, true or on as opting
+  // out (inject.go at 1.26.0); 1.27 and later fall back to the default.
+  it('says when only an older istiod reads the value as opting out', () => {
+    expect(injectionValueCaveat({ [key]: 'no' }, {})).toContain(
+      'istiod is 1.26 or earlier, which reads sidecar.istio.io/inject=no as opting out'
+    );
+    expect(injectionValueCaveat({}, { [key]: 'off' })).toContain('inject=off');
+    for (const value of ['true', 'false', '', 'yes', 'On', 'Y']) {
+      expect(injectionValueCaveat({ [key]: value }, {})).toBe('');
+    }
+    expect(injectionValueCaveat({}, {})).toBe('');
+    // istiod after 1.32 reads only the label (injectRequired on istio main).
+    expect(injectionAnnotationCaveat({}, { [key]: 'false' })).toBe(
+      'istiod is newer than 1.32, which reads only the label'
+    );
+    expect(injectionAnnotationCaveat({ [key]: 'false' }, { [key]: 'false' })).toBe('');
+    expect(injectionAnnotationCaveat({}, { [key]: 'true' })).toBe('');
+    const state = podMeshState(
+      asObj({
+        metadata: { name: 'app', namespace: 'apps', labels: { [key]: 'no' } },
+        spec: { containers: [] },
+      }),
+      labelled({ 'istio-injection': 'enabled' }),
+      withDefaultTag
+    );
+    expect(state.reason).toBe(
+      'namespace enables injection but this pod has no sidecar (restart required? not if istiod is 1.26 or earlier, which reads sidecar.istio.io/inject=no as opting out)'
+    );
+  });
+});
+
+describe('meshBadgeText for a pod that has not started', () => {
+  // The Traffic Map calls it "not started" too.
+  it('says Not started', () => {
+    expect(meshBadgeText({ mode: 'unknown', reason: 'r', notStarted: true }, 'Unknown').label).toBe(
+      'Not started'
+    );
+  });
+});
+
+describe('meshBadgeText', () => {
+  it('names a pending pod and warns for any pod not captured or rejected', () => {
+    expect(meshBadgeText({ mode: 'ambient', reason: '' }, 'Ambient')).toEqual({
+      label: 'Ambient',
+      warning: false,
+    });
+    expect(
+      meshBadgeText({ mode: 'out-of-mesh', reason: '', ambientCapture: 'pending' }, 'Out of mesh')
+    ).toEqual({ label: 'Ambient pending', warning: true });
+    expect(
+      meshBadgeText({ mode: 'out-of-mesh', reason: '', ambientCapture: 'none' }, 'Out of mesh')
+    ).toEqual({ label: 'Out of mesh', warning: true });
+    expect(
+      meshBadgeText(
+        { mode: 'ambient', reason: '', share: '1/2', ambientCapture: 'pending' },
+        'Ambient'
+      )
+    ).toEqual({ label: 'Ambient 1/2', warning: true });
+    expect(
+      meshBadgeText(
+        { mode: 'sidecar', reason: '', injectorStopped: ['istio-system/istiod'] },
+        'Sidecar'
+      ).warning
+    ).toBe(true);
+  });
+});
+
+describe('ambientCaptureOf', () => {
+  const at = (value?: string) =>
+    asObj({
+      metadata: {
+        name: 'p',
+        namespace: 'apps',
+        annotations: value === undefined ? {} : { 'ambient.istio.io/redirection': value },
+      },
+    });
+  it('takes only enabled and pending, anything else as not captured', () => {
+    expect(ambientCaptureOf(at('enabled'))).toBe('enabled');
+    expect(ambientCaptureOf(at('pending'))).toBe('pending');
+    expect(ambientCaptureOf(at('disabled'))).toBe('none');
+    expect(ambientCaptureOf(at())).toBe('none');
+    expect(ambientCaptureOf(null)).toBe('none');
+  });
+});
+
 describe('podMode', () => {
   const plain = (spec: any, annotations = {}) =>
     asObj({ metadata: { name: 'p', namespace: 'apps', annotations }, spec });
@@ -958,6 +1371,14 @@ describe('podMode', () => {
     expect(podMode(plain(native))).toBe('sidecar');
     expect(podMode(asObj(pod('orders')))).toBe('ambient');
     expect(podMode(plain({ containers: [{ name: 'app' }] }))).toBe('not in the mesh');
+    expect(
+      podMode(
+        plain({ containers: [{ name: 'app' }] }, { 'ambient.istio.io/redirection': 'pending' })
+      )
+    ).toBe('ambient pending');
+    expect(
+      podMode(asObj({ metadata: { name: 'p' }, spec: {}, status: { phase: 'Pending' } }))
+    ).toBe('not started');
   });
 });
 
@@ -1206,6 +1627,20 @@ describe('workloadPods', () => {
     ).toEqual([mine]);
   });
 
+  it('reads the whole selector, matchExpressions included', () => {
+    const stable = labelled('legacy', { app: 'web', track: 'stable' });
+    const canary = labelled('legacy', { app: 'web', track: 'canary' });
+    const w = workload({
+      matchLabels: { app: 'web' },
+      matchExpressions: [{ key: 'track', operator: 'In', values: ['stable'] }],
+    });
+    expect(workloadPods(w, [stable, canary])).toEqual([stable]);
+    expect(
+      workloadPods(workload({ matchExpressions: [{ key: 'track', operator: 'Exists' }] }), [stable])
+    ).toEqual([stable]);
+    expect(workloadPods(workload({}), [stable])).toEqual([]);
+  });
+
   it('takes the pods of its own cluster only, in a multi-cluster view', () => {
     const inCluster = (cluster: string, obj: any) => ({ ...obj, cluster });
     const mine = inCluster('a', labelled('legacy', { app: 'web' }));
@@ -1265,6 +1700,66 @@ describe('workloadMeshState', () => {
 
   it('has nothing to say about a workload without pods', () => {
     expect(workloadMeshState([], asObj(ns('legacy')))).toBeUndefined();
+  });
+
+  // Whichever pod comes first, one istio-cni has not captured turns the badge
+  // into a warning, a pending one (its connections fail) first.
+  it('warns when any pod is not captured, whatever the pod order', () => {
+    const ambientNs = asObj({
+      metadata: { name: 'apps', labels: { 'istio.io/dataplane-mode': 'ambient' } },
+    });
+    const marked = (name: string, value?: string) =>
+      asObj({
+        metadata: {
+          name,
+          namespace: 'apps',
+          annotations: value ? { 'ambient.istio.io/redirection': value } : {},
+        },
+        spec: { containers: [{ name: 'app' }] },
+      });
+    const captured = marked('a', 'enabled');
+    const held = marked('b', 'pending');
+    const unmarked = marked('c');
+    for (const pods of [
+      [unmarked, held],
+      [held, unmarked],
+    ]) {
+      // Not every pod is pending, so the badge does not say "Ambient pending".
+      const state = workloadMeshState(pods, ambientNs);
+      expect(state?.ambientCapture).toBe('none');
+      expect(state?.reason).toMatch(
+        /^2 of 2 pods are meant for ambient but not \(fully\) captured by ztunnel, for example: .*=pending/
+      );
+    }
+    expect(workloadMeshState([held, held], ambientNs)?.ambientCapture).toBe('pending');
+    const mixed = workloadMeshState([captured, held], ambientNs);
+    expect(mixed).toMatchObject({ mode: 'ambient', share: '1/2', ambientCapture: 'pending' });
+    expect(workloadMeshState([captured, captured], ambientNs)?.ambientCapture).toBeUndefined();
+    // The pod's reason speaks of "this pod", so the workload says how many.
+    expect(workloadMeshState([captured, captured], ambientNs)?.reason).toMatch(/^all 2 pods: /);
+    expect(workloadMeshState([captured], ambientNs)?.reason).not.toMatch(/^all/);
+    // The tooltip names the pod that made the badge a warning.
+    const three = workloadMeshState([captured, unmarked, held], ambientNs);
+    expect(three).toMatchObject({ share: '1/3', ambientCapture: 'pending' });
+    expect(three?.reason).toMatch(/^2 of 3 pods differ, for example: .*=pending/);
+    const waiting = asObj({
+      metadata: { name: 'd', namespace: 'apps' },
+      spec: { containers: [{ name: 'app' }] },
+      status: { phase: 'Pending' },
+    });
+    const notCaptured = workloadMeshState([unmarked, waiting], ambientNs);
+    expect(notCaptured).toMatchObject({ mode: 'out-of-mesh', ambientCapture: 'none' });
+    expect(notCaptured?.reason).toMatch(
+      /^1 of 2 pods is meant for ambient .*has not marked this pod.*; 1 of 2 pods differs: .*has not started yet/
+    );
+    // One pending pod beside one opted out: counted by what each is.
+    const optedOut = asObj({
+      metadata: { name: 'e', namespace: 'apps', labels: { 'istio.io/dataplane-mode': 'none' } },
+      spec: { containers: [{ name: 'app' }] },
+    });
+    expect(workloadMeshState([optedOut, held], ambientNs)?.reason).toMatch(
+      /^1 of 2 pods is meant for ambient but not \(fully\) captured/
+    );
   });
 });
 

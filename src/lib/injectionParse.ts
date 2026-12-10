@@ -9,6 +9,7 @@
  */
 
 import { isRunningIstiod, istiodAnswers, istiodUnavailable } from './controlPlaneParse';
+import { podFinished } from './podPhase';
 
 export interface LabelSelectorRequirement {
   key: string;
@@ -494,12 +495,7 @@ export function istiodPodReasons(
   };
   const live = pods
     .filter(pod => selectorMatches(selector, pod.metadata.labels) && owned(pod))
-    .filter(pod => {
-      const phase = pod.jsonData?.status?.phase;
-      return (
-        !pod.jsonData?.metadata?.deletionTimestamp && phase !== 'Succeeded' && phase !== 'Failed'
-      );
-    })
+    .filter(pod => !pod.jsonData?.metadata?.deletionTimestamp && !podFinished(pod))
     .sort((a, b) => a.metadata.name.localeCompare(b.metadata.name));
   const reasons = live.map(pod => {
     const status = pod.jsonData?.status ?? {};

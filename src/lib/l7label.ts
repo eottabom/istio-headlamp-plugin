@@ -1,5 +1,6 @@
 import { stoppedIstiodsNoun, stoppedUpdatesClause } from './injectionParse';
 import { L7Coverage } from './l7decision';
+import { AMBIENT_REDIRECTION } from './labels';
 
 /**
  * The "Enforcement layer" chip for an AuthorizationPolicy, as plain data.
@@ -42,8 +43,8 @@ export function enforcementLabel(coverage: L7Coverage): EnforcementLabel {
       if (coverage.injectorUnchecked) {
         return { label: `${layer} — sidecars, injector unconfirmed`, color: 'default' };
       }
-      // With the ambient label as well, pods without a sidecar use ztunnel.
-      // Only labels were read, so whether such a pod exists is not known.
+      // Pods without a sidecar may use ztunnel: the namespace's ambient label
+      // says they may exist, or matching Pods read show they do.
       if (coverage.ambientPods) {
         return coverage.ambientUnconfirmed
           ? { label: `${layer} — sidecars, ambient unconfirmed`, color: 'warning' }
@@ -140,15 +141,24 @@ function sidecarEnforcement(coverage: Extract<L7Coverage, { state: 'sidecar' }>)
 }
 
 /**
- * What happens to the pods without a sidecar in a namespace with both data
- * plane labels: they are in ambient, and ztunnel treats the policy by action.
- * Only labels were read, so it is worded as what applies to such pods, if
- * any, and as conditional when ztunnel itself could not be confirmed.
+ * What happens to the pods without a sidecar beside the sidecar verdict: they
+ * are in ambient, and ztunnel treats the policy by action. Said from the
+ * namespace's ambient label, it is worded as what applies to such pods, if
+ * any; from the Pods read, as what applies to them. Conditional when ztunnel
+ * itself could not be confirmed.
  */
-export function ambientPodsNote(action: string | undefined, unconfirmed?: boolean): string {
+export function ambientPodsNote(
+  action: string | undefined,
+  unconfirmed?: boolean,
+  from: 'namespace' | 'pods' = 'namespace'
+): string {
+  const why =
+    from === 'pods'
+      ? "Some matching Pods here have no sidecar and use the istio.io/dataplane-mode=ambient label or istio-cni's ambient mark"
+      : 'The namespace also carries istio.io/dataplane-mode=ambient';
   const start = unconfirmed
-    ? 'The namespace also carries istio.io/dataplane-mode=ambient, and whether ztunnel runs could not be confirmed. If it does, any pod here without a sidecar, created before injection was on or opted out of it, is in ambient mode, '
-    : 'The namespace also carries istio.io/dataplane-mode=ambient. Any pod here without a sidecar, created before injection was on or opted out of it, is in ambient mode, ';
+    ? `${why}, and whether ztunnel runs could not be confirmed. If it does, a pod here without a sidecar, created before injection was on or opted out of it, is in ambient mode once istio-cni marks it (${AMBIENT_REDIRECTION}=enabled), `
+    : `${why}. A pod here without a sidecar, created before injection was on or opted out of it, is in ambient mode once istio-cni marks it (${AMBIENT_REDIRECTION}=enabled), `;
   switch (action ?? 'ALLOW') {
     case 'ALLOW':
       return `${start}where ztunnel never matches a rule with L7 attributes, so the traffic such rules would allow is denied unless another rule or ALLOW policy allows it.`;

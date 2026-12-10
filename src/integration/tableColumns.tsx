@@ -2,8 +2,16 @@ import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Typography } from '@mui/material';
 import { MeshBadge } from '../components/common/Badges';
+import { useZtunnelPresence } from '../lib/detect';
 import { useSidecarInjectors } from '../lib/injection';
-import { namespaceOf, podMeshState, workloadMeshState, workloadPods } from '../lib/mesh';
+import {
+  ambientCaptureOf,
+  InjectorStateLike,
+  namespaceOf,
+  podMeshState,
+  workloadMeshState,
+  workloadPods,
+} from '../lib/mesh';
 import { readFor, requestOf } from '../lib/readScope';
 import { useCoveredList, useReadScope } from '../lib/useReadScope';
 
@@ -21,7 +29,25 @@ function PodMeshCell({ pod }: { pod: KubeObject }) {
   const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
   const ns = namespaceOf(pod, namespaces);
   const injectors = useSidecarInjectors(pod.cluster);
+  // Only a pod istio-cni marked enrolled needs to know whether ztunnel runs:
+  // the mark and the redirection stay when ztunnel is removed.
+  if (ambientCaptureOf(pod) === 'enabled') {
+    return <EnrolledPodMeshBadge pod={pod} namespace={ns} injectors={injectors} />;
+  }
   return <MeshBadge state={podMeshState(pod, ns as any, injectors)} />;
+}
+
+function EnrolledPodMeshBadge({
+  pod,
+  namespace,
+  injectors,
+}: {
+  pod: KubeObject;
+  namespace: unknown;
+  injectors: InjectorStateLike;
+}) {
+  const ztunnel = useZtunnelPresence(pod.cluster);
+  return <MeshBadge state={podMeshState(pod, namespace as any, injectors, ztunnel)} />;
 }
 
 function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
@@ -43,7 +69,18 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   // A CronJob has no selector and never runs pods of its own.
   if (!(workload.jsonData as any)?.spec?.selector) return dash;
 
-  const state = pods && workloadMeshState(workloadPods(workload, pods), ns as any, injectors);
+  const own = pods ? workloadPods(workload, pods) : [];
+  if (own.some(pod => ambientCaptureOf(pod) === 'enabled')) {
+    return (
+      <EnrolledWorkloadMeshBadge
+        cluster={workload.cluster}
+        pods={own}
+        namespace={ns}
+        injectors={injectors}
+      />
+    );
+  }
+  const state = pods && workloadMeshState(own, ns as any, injectors);
   if (state) return <MeshBadge state={state} />;
   // A failed list can still hold the pods of the namespaces that answered, so
   // finding none here does not mean the workload has none. Only this
@@ -66,10 +103,36 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   return dash;
 }
 
+function EnrolledWorkloadMeshBadge({
+  cluster,
+  pods,
+  namespace,
+  injectors,
+}: {
+  cluster?: string;
+  pods: KubeObject[];
+  namespace: unknown;
+  injectors: InjectorStateLike;
+}) {
+  const ztunnel = useZtunnelPresence(cluster);
+  const state = workloadMeshState(pods, namespace as any, injectors, ztunnel);
+  return state ? <MeshBadge state={state} /> : null;
+}
+
+/**
+ * Headlamp v0.45 and v0.46 redraw a cell only when its column value changes
+ * (MemoCell in components/common/Table/Table.tsx; main also compares the
+ * row). The value is the row's object itself, which Headlamp replaces on
+ * every watch update (KubeList.applyUpdate), so the badge follows the pod.
+ * Not being text, it stays out of the search box (TanStack searches only
+ * string and number columns), and sorting and filtering on it are off.
+ */
 const meshColumn = (render: (item: any) => JSX.Element) => ({
   id: 'istio-mesh',
   label: 'Mesh',
-  getValue: () => '',
+  getValue: (item: any) => item,
+  sort: false,
+  disableFiltering: true,
   render,
   gridTemplate: 'min-content',
 });

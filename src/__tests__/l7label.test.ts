@@ -352,6 +352,12 @@ describe('sidecarSummary', () => {
 // Pods without a sidecar are in ambient; what ztunnel makes of the policy
 // depends on its action, so the note may not say the same for all of them.
 describe('ambientPodsNote', () => {
+  // A sidecar namespace without the ambient label can still hold ambient Pods.
+  it('names the Pods, not a namespace label, when the Pods were read', () => {
+    const note = ambientPodsNote('DENY', false, 'pods');
+    expect(note).toMatch(/^Some matching Pods here have no sidecar/);
+    expect(note).not.toContain('namespace also carries');
+  });
   it.each([
     ['ALLOW', /traffic such rules would allow is denied/],
     [undefined, /traffic such rules would allow is denied/],

@@ -673,4 +673,13 @@ test('the Traffic Map side panel shows a node, its peers and its last 24 h', asy
   await expect(loadgen.getByRole('heading', { name: 'In' })).toBeVisible();
   await expect(loadgen.getByRole('heading', { name: 'Out' })).toBeVisible();
   await expect(loadgen.getByRole('img', { name: 'Out, last 24 h' })).toBeVisible();
+
+  // Its card shows the panel's totals, and a ring of its bytes by security.
+  const out = await loadgen
+    .locator('dt', { hasText: /^Out$/ })
+    .locator('xpath=following-sibling::dd[1]')
+    .textContent();
+  expect(out).toMatch(/\d/);
+  await expect(node('loadgen')).toContainText(`Out ${out}`);
+  await expect(node('loadgen').getByRole('img', { name: /% of the traffic shown$/ })).toBeVisible();
 });

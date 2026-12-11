@@ -18,10 +18,19 @@ import {
   useStore,
   ViewportPortal,
 } from '@xyflow/react';
-import { memo, ReactNode } from 'react';
-import { EdgeKind, Hidden, MIN_SHARE, TrafficEdge, TrafficNode } from '../lib/trafficGraph';
+import { Fragment, memo, ReactNode } from 'react';
+import {
+  EDGE_KINDS,
+  EdgeKind,
+  Hidden,
+  MIN_SHARE,
+  NodeTotals,
+  TrafficEdge,
+  TrafficNode,
+} from '../lib/trafficGraph';
 import { ARROW, BOX_TITLE, drawRoute, Route } from '../lib/trafficLayout';
 import { formatRate } from '../lib/trafficParse';
+import { arcPath, shareArcs, shareText } from '../lib/trafficRing';
 
 /** Headlamp hands its Map icons to plugins at runtime only. */
 const MapIcon = (window as any).pluginLib?.ResourceMap?.KubeIcon;
@@ -103,6 +112,8 @@ export interface NodeData {
   /** Kubernetes kind of a workload, when known. */
   objKind?: string;
   faded?: boolean;
+  /** Its bytes in and out, by security; none until the rates are read. */
+  totals?: NodeTotals;
   [key: string]: unknown;
 }
 
@@ -111,13 +122,14 @@ export interface EdgeData {
   route?: Route;
   /** From edgeStyle. */
   look: { color: string; dash?: string };
+  width: number;
   faded?: boolean;
   /** Rates are shown on the edges of the selected node only. */
   showRate?: boolean;
   [key: string]: unknown;
 }
 
-// The Map's KubeObjectNode, with names on up to two lines.
+// The Map's KubeObjectNode, with a line of rates under the name.
 const Container = styled('div')<{ selected?: boolean; count?: number; tone?: string }>(
   ({ theme, selected, count = 0, tone }) => {
     const card = (offset: string, z: string) => ({
@@ -186,13 +198,135 @@ const CircleBadge = styled('div')(({ theme }) => ({
 }));
 
 const Name = styled('div')({
+  fontSize: 15,
   lineHeight: 1.25,
-  overflowWrap: 'anywhere',
-  display: '-webkit-box',
-  WebkitLineClamp: 2,
-  WebkitBoxOrient: 'vertical',
+  whiteSpace: 'nowrap',
   overflow: 'hidden',
+  textOverflow: 'ellipsis',
 });
+
+/** Size of the ring around a card's icon, its radius and its width. */
+const RING = 52;
+const RING_R = 24;
+const RING_W = 4;
+
+/**
+ * How each kind is drawn on a ring, `scale` times the size of a card's: by shape as well
+ * as colour, as on the edges. A dotted arc this short reads as a spinner, so an
+ * unreported share is thin instead.
+ */
+function ringLook(kind: EdgeKind, theme: Theme, scale = 1) {
+  const { color } = edgeStyle(kind, theme);
+  if (kind === 'no-mtls')
+    return { color, width: RING_W * scale, dash: `${5 * scale} ${2 * scale}` };
+  if (kind === 'unknown') return { color, width: 2 * scale, opacity: 0.6 };
+  return { color, width: RING_W * scale };
+}
+
+/**
+ * A ring around an icon: the node's bytes, in and out, split by security. Only its track
+ * until the rates are read, or when nothing is shown.
+ */
+function ShareRing({ totals, children }: { totals?: NodeTotals; children: ReactNode }) {
+  const theme = useTheme();
+  const arcs = totals ? shareArcs(totals.security) : [];
+  const c = RING / 2;
+  return (
+    <Box
+      sx={{
+        position: 'relative',
+        flexShrink: 0,
+        width: RING,
+        height: RING,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <svg
+        width={RING}
+        height={RING}
+        style={{ position: 'absolute', inset: 0 }}
+        {...(totals
+          ? { role: 'img', 'aria-label': shareText(totals.security, EDGE_TEXT) }
+          : { 'aria-hidden': true })}
+      >
+        <circle
+          cx={c}
+          cy={c}
+          r={RING_R}
+          fill="none"
+          stroke={theme.palette.divider}
+          strokeWidth={RING_W}
+        />
+        {arcs.map(a => {
+          const look = ringLook(a.kind, theme);
+          const stroke = {
+            fill: 'none',
+            stroke: look.color,
+            strokeWidth: look.width,
+            strokeDasharray: look.dash,
+            opacity: look.opacity,
+          };
+          return arcs.length === 1 ? (
+            <circle key={a.kind} cx={c} cy={c} r={RING_R} {...stroke} />
+          ) : (
+            <path key={a.kind} d={arcPath(c, c, RING_R, a.start, a.end)} {...stroke} />
+          );
+        })}
+      </svg>
+      {children}
+    </Box>
+  );
+}
+
+/** The sides of a card's rates with something on them, In first. */
+function rateSides(totals?: NodeTotals): ['in' | 'out', number][] {
+  if (!totals) return [];
+  return (
+    [
+      ['in', totals.inRate],
+      ['out', totals.outRate],
+    ] as ['in' | 'out', number][]
+  ).filter(([, rate]) => rate > 0);
+}
+
+const DIRECTION_TEXT = { in: 'In', out: 'Out' };
+
+/**
+ * A card's line of rates: the numbers stand out, the words and units stay small. Plain
+ * spaces between them, so it reads and copies as `In 282 B/s Out 276 B/s`.
+ */
+function Rates({ sides }: { sides: ['in' | 'out', number][] }) {
+  return (
+    <Box
+      sx={{
+        fontSize: 11,
+        color: 'text.secondary',
+        fontVariantNumeric: 'tabular-nums',
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+      }}
+    >
+      {sides.map(([dir, rate], i) => {
+        const [value, unit] = formatRate(rate).split(' ');
+        return (
+          <Fragment key={dir}>
+            {i > 0 && ' '}
+            <Box component="span" sx={{ ml: i > 0 ? '4px' : 0 }}>
+              {DIRECTION_TEXT[dir]}
+            </Box>{' '}
+            <Box component="span" sx={{ fontSize: 12, fontWeight: 600, color: 'text.primary' }}>
+              {value}
+            </Box>
+            {` ${unit}`}
+          </Fragment>
+        );
+      })}
+    </Box>
+  );
+}
 
 const KIND_TEXT: Record<TrafficNode['kind'], string> = {
   namespace: 'Namespace',
@@ -224,12 +358,37 @@ const HINT: Partial<Record<TrafficNode['kind'], string>> = {
 
 export const TrafficNodeView = memo(({ data, selected }: NodeProps) => {
   const theme = useTheme();
-  const { node, objKind, faded } = data as NodeData;
+  const { node, objKind, faded, totals } = data as NodeData;
   const kind = node.app ? 'App' : objKind ?? KIND_TEXT[node.kind];
   const icon = node.app ? 'mdi:apps' : OTHER_ICONS[node.kind];
   const color = KIND_COLOR[node.app ? 'app' : node.kind];
+  // A fold node's panel lists its peers without totals; its card does the same, and keeps
+  // its ring: how the bytes of those peers are secured.
+  const sides = node.kind === 'fold' ? [] : rateSides(totals);
+  const hint = HINT[node.kind];
   return (
-    <Tooltip title={HINT[node.kind] ?? ''} enterDelay={400} disableInteractive>
+    <Tooltip
+      // The name and rates in full, which the card can cut.
+      title={
+        <>
+          {node.name}
+          {!!sides.length && (
+            <>
+              <br />
+              {sides.map(([dir, rate]) => `${DIRECTION_TEXT[dir]} ${formatRate(rate)}`).join(' · ')}
+            </>
+          )}
+          {hint && (
+            <>
+              <br />
+              {hint}
+            </>
+          )}
+        </>
+      }
+      enterDelay={400}
+      disableInteractive
+    >
       <Container
         selected={selected}
         count={node.count}
@@ -246,14 +405,17 @@ export const TrafficNodeView = memo(({ data, selected }: NodeProps) => {
         <Handle type="target" position={Position.Top} style={{ opacity: 0 }} />
         <Handle type="source" position={Position.Bottom} style={{ opacity: 0 }} />
         {!!node.count && <CircleBadge title={BADGE_TEXT(node)}>{node.count}</CircleBadge>}
-        {!icon && KubeIcon ? (
-          <KubeIcon width="42px" height="42px" kind={kind} />
-        ) : (
-          <TintedIcon icon={icon ?? 'mdi:cube-outline'} color={color} size="42px" />
-        )}
-        <Box sx={{ overflow: 'hidden' }}>
-          <Box sx={{ opacity: 0.8, fontSize: 14 }}>{kind}</Box>
+        <ShareRing totals={totals}>
+          {!icon && KubeIcon ? (
+            <KubeIcon width="42px" height="42px" kind={kind} />
+          ) : (
+            <TintedIcon icon={icon ?? 'mdi:cube-outline'} color={color} size="42px" />
+          )}
+        </ShareRing>
+        <Box sx={{ overflow: 'hidden', lineHeight: 1.25 }}>
+          <Box sx={{ opacity: 0.8, fontSize: 13 }}>{kind}</Box>
           <Name>{node.name}</Name>
+          {!!sides.length && <Rates sides={sides} />}
         </Box>
       </Container>
     </Tooltip>
@@ -270,6 +432,15 @@ const Frame = styled('div')(({ theme }) => ({
   borderRadius: theme.spacing(1.5),
 }));
 
+/** A rim of the background colour round each letter, so the words read over an edge. */
+const halo = (color: string) =>
+  [0, 45, 90, 135, 180, 225, 270, 315]
+    .map(deg => {
+      const rad = (deg * Math.PI) / 180;
+      return `${(2 * Math.cos(rad)).toFixed(1)}px ${(2 * Math.sin(rad)).toFixed(1)}px 0 ${color}`;
+    })
+    .join(', ');
+
 const Title = styled('div')(({ theme }) => ({
   position: 'absolute',
   top: 0,
@@ -284,8 +455,12 @@ const Title = styled('div')(({ theme }) => ({
   gap: '4px',
   margin: '6px 8px',
   padding: '2px 4px',
-  borderRadius: theme.spacing(0.75),
-  background: theme.palette.background.paper,
+  // No background: an edge passing behind stays one line, and the halo keeps the words
+  // readable over it.
+  textShadow: halo(theme.palette.background.paper),
+  '& svg': {
+    filter: `drop-shadow(0 0 1.5px ${theme.palette.background.paper}) drop-shadow(0 0 1.5px ${theme.palette.background.paper})`,
+  },
   fontSize: '16px',
   whiteSpace: 'nowrap',
   overflow: 'hidden',
@@ -294,8 +469,8 @@ const Title = styled('div')(({ theme }) => ({
 
 /**
  * The title of a namespace box, drawn above the edges: they reach the nodes of the box
- * through it, and pass behind it instead of through the words. It lets clicks and the
- * pointer through, so the full name of a cut title shows from the box below it.
+ * through it, behind its words. It lets clicks and the pointer through, so the full name
+ * of a cut title shows from the box below it.
  */
 function FrameLabel({ title, children }: { title: string; children: ReactNode }) {
   const node = useInternalNode(useNodeId() ?? '');
@@ -335,9 +510,6 @@ export const NamespaceGroup = memo(({ data }: NodeProps) => {
   );
 });
 
-/** The edge kinds, in the order of the filter chips, the legend and the panel's charts. */
-export const EDGE_KINDS: EdgeKind[] = ['mtls', 'no-mtls', 'unknown'];
-
 /** The name of each edge kind, on the map, in its legend and in the side panel. */
 export const EDGE_TEXT: Record<EdgeKind, string> = {
   mtls: 'mTLS',
@@ -346,18 +518,32 @@ export const EDGE_TEXT: Record<EdgeKind, string> = {
 };
 
 /**
- * Colour and dash of each edge kind: mTLS keeps the Map's grey, an unreported policy the
- * same grey dotted, and only plaintext the warning colour.
+ * Headlamp's green for a healthy status (themes.ts, `home.status.success`, as of
+ * headlamp-plugin 0.14). Its dark theme makes `success.main` a pale tint for chip
+ * backgrounds, too light for a line; that tint is what shows if Headlamp drops the field.
  */
-export function edgeStyle(kind: EdgeKind, theme: Theme): { color: string; dash?: string } {
-  if (kind === 'no-mtls') return { color: theme.palette.warning.main, dash: '6 4' };
-  const color = alpha(theme.palette.action.active, 0.8);
-  return kind === 'unknown' ? { color, dash: '1 4' } : { color };
+const okColor = (theme: Theme): string =>
+  (theme.palette as any).home?.status?.success ?? theme.palette.success.main;
+
+/**
+ * Colour and dash of each edge kind on a line `width` px wide, on edges, rings, the legend
+ * and the charts: mTLS green, plaintext the warning colour dashed, and an unreported
+ * policy grey dotted. The dashes tell them apart without the colours, so their gaps stay
+ * 2 px however wide the line: a round cap takes half the width at each end.
+ */
+export function edgeStyle(
+  kind: EdgeKind,
+  theme: Theme,
+  width = 2
+): { color: string; dash?: string } {
+  if (kind === 'no-mtls') return { color: theme.palette.warning.main, dash: `6 ${2 + width}` };
+  if (kind === 'mtls') return { color: okColor(theme) };
+  return { color: alpha(theme.palette.action.active, 0.8), dash: `1 ${2 + width}` };
 }
 
 export const TrafficEdgeView = memo((props: EdgeProps) => {
   const theme = useTheme();
-  const { edge, route, look, faded, showRate } = props.data as EdgeData;
+  const { edge, route, look, width, faded, showRate } = props.data as EdgeData;
   // Without a layout, straight down from the bottom of its source to the top of its target.
   const { path, head, spots } = drawRoute(
     route ?? {
@@ -367,7 +553,8 @@ export const TrafficEdgeView = memo((props: EdgeProps) => {
       arrow: ARROW,
       ends: [0, 0],
       label: { x: props.sourceX, y: props.sourceY },
-    }
+    },
+    width
   );
   const label = route?.label ?? spots[0];
   const { color, dash } = look;
@@ -378,20 +565,13 @@ export const TrafficEdgeView = memo((props: EdgeProps) => {
         path={path}
         style={{
           stroke: color,
-          strokeWidth: edge.kind === 'no-mtls' ? 2 : 1.5,
+          strokeWidth: width,
           strokeDasharray: dash,
           strokeLinecap: 'round',
           opacity: faded ? fadedOpacity(theme) : 1,
         }}
       />
-      <path
-        d={head}
-        fill={color}
-        stroke={color}
-        strokeWidth={1}
-        strokeLinejoin="round"
-        opacity={faded ? fadedOpacity(theme) : 1}
-      />
+      <path d={head} fill={color} opacity={faded ? fadedOpacity(theme) : 1} />
       {showRate && (
         <EdgeLabelRenderer>
           <Box
@@ -533,6 +713,49 @@ export function Legend() {
           </Box>
         );
       })}
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, whiteSpace: 'nowrap' }}>
+        <LegendRing theme={theme} />
+        Ring: share of bytes
+      </Box>
+      <Box sx={{ whiteSpace: 'nowrap' }}>Line width: rate</Box>
     </Box>
+  );
+}
+
+/** The legend's ring against a card's. */
+const LEGEND_RING = 0.625;
+
+/** A small ring with every kind, as the cards draw them. */
+function LegendRing({ theme }: { theme: Theme }) {
+  const arcs: [EdgeKind, number, number][] = [
+    ['mtls', 0, 200],
+    ['no-mtls', 200, 300],
+    ['unknown', 300, 360],
+  ];
+  return (
+    <svg width="16" height="16" aria-hidden="true">
+      <circle
+        cx="8"
+        cy="8"
+        r="6"
+        fill="none"
+        stroke={theme.palette.divider}
+        strokeWidth={RING_W * LEGEND_RING}
+      />
+      {arcs.map(([kind, start, end]) => {
+        const look = ringLook(kind, theme, LEGEND_RING);
+        return (
+          <path
+            key={kind}
+            d={arcPath(8, 8, 6, start, end)}
+            fill="none"
+            stroke={look.color}
+            strokeWidth={look.width}
+            strokeDasharray={look.dash}
+            opacity={look.opacity}
+          />
+        );
+      })}
+    </svg>
   );
 }

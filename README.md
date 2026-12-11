@@ -313,6 +313,17 @@ hidden (off by default). The map says how many flows these keep from being drawn
 Behind a waypoint, the map draws client -> waypoint -> service: waypoints' own
 reports are not read.
 
+Each node shows its bytes per second In and Out, and a ring around its icon splits
+them into mTLS, No mTLS and mTLS not reported. In counts the flows it receives and
+Out the flows it starts, each with its bytes both ways, as on the edges. They count
+all its traffic of the kinds shown, the flows Fold and Hide keep off the map
+included, so they match its side panel and can be more than its edges add up to. A
+side with no traffic is left out, and a fold node, like its panel, shows its ring
+only. An edge's width follows its rate: the busiest edge drawn is widest, and
+edges a thousandth of it or less are thinnest. An edge runs straight when nothing
+is in its way, no node, no other namespace's box and no edge beside it; otherwise
+it keeps its route around them.
+
 Clicking a node opens a side panel: what it is, and its traffic In and Out, peer by
 peer, with the security of each flow, including the flows Fold and Hide keep off the
 map. For a namespace, workload or app, the panel also charts the last 24 h of In and

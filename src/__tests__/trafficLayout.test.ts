@@ -4,17 +4,20 @@ import { buildGraph, EdgeKind, GraphView } from '../lib/trafficGraph';
 import {
   ARROW,
   ARROW_MIN,
+  arrowSize,
   Box,
   BOX_PAD,
   BOX_TITLE,
   drawRoute,
   edgePath,
+  edgeWidth,
   groupId,
   LABEL_H,
   LABEL_W,
   layoutGraph,
   NODE_H,
   NODE_W,
+  Point,
   Route,
 } from '../lib/trafficLayout';
 import { Flow, OUTSIDE_IN } from '../lib/trafficParse';
@@ -389,6 +392,32 @@ describe('edge routes', () => {
     for (const r of layoutGraph(crowd).edges.values()) expect(r.arrow).toBe(ARROW_MIN);
   });
 
+  it('go straight where nothing is in the way', () => {
+    const g = buildGraph([flow('a/x', 'a/y')], inside('a'));
+    const r = layoutGraph(g).edges.get(g.edges[0].id)!;
+    expect(r.via).toEqual([]);
+    const slope = (r.tip.x - r.from.x) / (r.tip.y - r.from.y);
+    expect(r.ends).toEqual([slope, slope]);
+    // Every point of the line on the line from its source to its tip.
+    for (const p of sample(drawRoute(r).path))
+      expect(Math.abs(r.from.x + slope * (p.y - r.from.y) - p.x)).toBeLessThan(0.2);
+  });
+
+  it('keep their route round a node a straight line would cross', () => {
+    const g = buildGraph([flow('a/x', 'a/y'), flow('a/y', 'a/z'), flow('a/x', 'a/z')], inside('a'));
+    const layout = layoutGraph(g);
+    const [x, y, z] = ['a/x', 'a/y', 'a/z'].map(id => layout.nodes.get(id)!);
+    expect(x.y < y.y && y.y < z.y).toBe(true);
+    const r = layout.edges.get('a/x>a/z:mtls')!;
+    const at = (py: number) =>
+      r.from.x + ((r.tip.x - r.from.x) * (py - r.from.y)) / (r.tip.y - r.from.y);
+    const midY = y.y + NODE_H / 2;
+    // The straight line would pass through the node between, or within 14 px of it.
+    expect(at(midY) > y.x - 14 && at(midY) < y.x + NODE_W + 14).toBe(true);
+    expect(r.via.length).toBeGreaterThan(0);
+    expect(sample(drawRoute(r).path).some(p => inNode(p, [y]))).toBe(false);
+  });
+
   // Edges drawn backwards used to turn square below their source and above their target.
   it('come back up out of the side of a node and into the side of another', () => {
     const g = buildGraph(
@@ -441,6 +470,76 @@ describe('edge routes', () => {
     }
   });
 
+  // A straight edge used to hold a lane in each row it passed and cross the row elsewhere,
+  // on top of the edge given the lane beside it.
+  it('keep a straight edge apart from the others in the rows it passes, on random graphs', () => {
+    let straight = 0;
+    for (const g of randomGraphs(60)) {
+      const layout = layoutGraph(g);
+      const rows = [...new Set([...layout.nodes.values()].map(p => p.y))];
+      const at = new Map<number, { x: number; straight: boolean }[]>();
+      for (const e of g.edges) {
+        const r = layout.edges.get(e.id)!;
+        if (r.tip.y <= r.from.y) continue;
+        const points = sample(drawRoute(r).path);
+        const mids = rows
+          .filter(y => y > r.from.y && y + NODE_H < r.tip.y)
+          .map(y => y + NODE_H / 2);
+        const isStraight = !r.via.length && mids.length > 0;
+        if (isStraight) straight++;
+        for (const y of mids) {
+          const p = points.reduce((a, b) => (Math.abs(b.y - y) < Math.abs(a.y - y) ? b : a));
+          at.set(y, [...(at.get(y) ?? []), { x: p.x, straight: isStraight }]);
+        }
+      }
+      for (const list of at.values())
+        list.forEach((a, i) =>
+          list.slice(i + 1).forEach(b => {
+            if (a.straight || b.straight) expect(Math.abs(a.x - b.x)).toBeGreaterThanOrEqual(4);
+          })
+        );
+    }
+    expect(straight).toBeGreaterThan(20);
+  });
+
+  // Drawn from the head itself: its tip, then its back corners.
+  it('size the arrowhead by the line, within the room the layout keeps', () => {
+    expect(arrowSize(ARROW, 2.5).length).toBeGreaterThan(arrowSize(ARROW, 1.5).length);
+    const corners = (head: string) =>
+      (head.match(/-?[\d.]+,-?[\d.]+/g) ?? []).map(xy => {
+        const [x, y] = xy.split(',').map(Number);
+        return { x, y };
+      });
+    // Apart along one of the six edges of the two: no overlap.
+    const apart = (a: Point[], b: Point[]) =>
+      [a, b].some(poly =>
+        poly.some((p, i) => {
+          const q = poly[(i + 1) % 3];
+          const along = (v: Point) => (q.y - p.y) * v.x - (q.x - p.x) * v.y;
+          const [ia, ib] = [a.map(along), b.map(along)];
+          return (
+            Math.max(...ia) <= Math.min(...ib) + 0.05 || Math.max(...ib) <= Math.min(...ia) + 0.05
+          );
+        })
+      );
+    for (const g of randomGraphs(60)) {
+      const layout = layoutGraph(g);
+      const thin = new Map<string, Point[][]>();
+      for (const e of g.edges) {
+        const r = layout.edges.get(e.id)!;
+        for (const w of [1.5, 2.5]) {
+          const [left, tip, right] = corners(drawRoute(r, w).head);
+          const back = { x: (left.x + right.x) / 2, y: (left.y + right.y) / 2 };
+          expect(Math.hypot(tip.x - back.x, tip.y - back.y)).toBeLessThanOrEqual(r.arrow + 0.1);
+          expect(Math.hypot(left.x - right.x, left.y - right.y)).toBeLessThanOrEqual(r.arrow + 0.1);
+        }
+        thin.set(e.target, [...(thin.get(e.target) ?? []), corners(drawRoute(r, 1.5).head)]);
+      }
+      for (const heads of thin.values())
+        heads.forEach((a, i) => heads.slice(i + 1).forEach(b => expect(apart(a, b)).toBe(true)));
+    }
+  });
+
   // Two edges between the same pair, one with mTLS and one without, run side by side.
   it('put rate labels where they do not cover each other', () => {
     const g = buildGraph(
@@ -452,5 +551,19 @@ describe('edge routes', () => {
     labels.forEach((p, i) =>
       labels.slice(i + 1).forEach(q => expect(labelsOverlap(p, q)).toBe(false))
     );
+  });
+});
+
+describe('edgeWidth', () => {
+  it('goes from 1.5 px to 2.5 px over three tenfold steps below the busiest edge', () => {
+    expect(edgeWidth(1e6, 1e6)).toBe(2.5);
+    expect(edgeWidth(5e6, 1e6)).toBe(2.5);
+    expect(edgeWidth(1e5, 1e6)).toBeCloseTo(1.5 + 2 / 3);
+    expect(edgeWidth(1e4, 1e6)).toBeCloseTo(1.5 + 1 / 3);
+    expect(edgeWidth(1e3, 1e6)).toBe(1.5);
+    expect(edgeWidth(10, 1e6)).toBe(1.5);
+    expect(edgeWidth(0, 1e6)).toBe(1.5);
+    expect(edgeWidth(10, 0)).toBe(1.5);
+    expect(edgeWidth(NaN, 1e6)).toBe(1.5);
   });
 });

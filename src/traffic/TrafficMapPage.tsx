@@ -54,6 +54,7 @@ import {
   bySecurity,
   defaultGroupBy,
   drawnNode,
+  EDGE_KINDS,
   edgeFlows,
   edgeFocus,
   EdgeKind,
@@ -64,12 +65,14 @@ import {
   levelOf,
   MIN_SHARE,
   neighbourhood,
+  NodeTotals,
+  nodeTotals,
   nodeTraffic,
   openedNamespace,
   structureKey,
   TrafficGraph,
 } from '../lib/trafficGraph';
-import { groupId, Layout, layoutGraph, NODE_H, NODE_W } from '../lib/trafficLayout';
+import { edgeWidth, groupId, Layout, layoutGraph, NODE_H, NODE_W } from '../lib/trafficLayout';
 import {
   DEFAULT_WINDOW,
   flowHistoryQuery,
@@ -79,7 +82,6 @@ import {
 } from '../lib/trafficQuery';
 import { useCoveredList } from '../lib/useReadScope';
 import {
-  EDGE_KINDS,
   EDGE_TEXT,
   EdgeData,
   edgeStyle,
@@ -333,9 +335,12 @@ function toFlow(
   selected: string | null,
   selectedEdge: string | null,
   workloads: Workloads,
-  theme: any
+  theme: any,
+  totals: Map<string, NodeTotals>
 ): { nodes: Node[]; edges: Edge[] } {
   const near = edgeFocus(graph, selectedEdge) ?? neighbourhood(graph, selected);
+  // Widths are against the busiest edge drawn, whatever is selected.
+  const maxRate = graph.edges.reduce((max, e) => Math.max(max, e.rate), 0);
   const nodes: Node[] = [...layout.groups].map(([id, b]) => ({
     id,
     type: 'group',
@@ -352,6 +357,7 @@ function toFlow(
       node: n,
       objKind: workloads.get(n.id)?.kind,
       faded: !!near && !near.nodes.has(n.id),
+      totals: totals.get(n.id),
     };
     nodes.push({
       id: n.id,
@@ -366,10 +372,12 @@ function toFlow(
     });
   }
   const edges: Edge[] = graph.edges.map(e => {
+    const width = edgeWidth(e.rate, maxRate);
     const data: EdgeData = {
       edge: e,
       route: layout.edges.get(e.id),
-      look: edgeStyle(e.kind, theme),
+      look: edgeStyle(e.kind, theme, width),
+      width,
       faded: !!near && !near.edges.has(e.id),
       showRate: !!near?.edges.has(e.id),
     };
@@ -457,9 +465,14 @@ function TrafficCanvas() {
   );
   const graph = useMemo(() => buildGraph(traffic.flows, view), [traffic.flows, view]);
   const layout = useStableLayout(graph);
+  // What each card shows, counted as its panel counts it.
+  const totals = useMemo(
+    () => nodeTotals(traffic.flows, view, graph.nodes),
+    [traffic.flows, view, graph.nodes]
+  );
   const { nodes, edges } = useMemo(
-    () => toFlow(graph, layout, selected, selectedEdge, workloads, theme),
-    [graph, layout, selected, selectedEdge, workloads, theme]
+    () => toFlow(graph, layout, selected, selectedEdge, workloads, theme, totals),
+    [graph, layout, selected, selectedEdge, workloads, theme, totals]
   );
   // A namespace box clicked stands for the namespace.
   const selectedNode =

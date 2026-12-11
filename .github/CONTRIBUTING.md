@@ -33,3 +33,102 @@ Reviewers read the description before the diff. Keep it short: a long descriptio
 - **AI usage**: end with one line, `AI usage: None`, or name the tool and what it did. You are responsible for every line of the pull request, whoever wrote it.
 
 Leave out the approaches you tried, how the pull request got here and the commit list. Discuss those in review threads.
+
+## Development
+
+Use Node.js 22.
+
+```sh
+npm ci
+npm start          # watch build; open Headlamp desktop to see changes
+npm run tsc        # type check
+npm run lint       # lint
+npm test           # unit tests
+npm run build      # production build
+npm run package    # tarball for distribution
+```
+
+`npm run package` writes `eottabom-istio-headlamp-plugin-<version>.tar.gz`; install it as the
+README describes. When copying a build by hand, copy the **contents** of `dist/` and
+`package.json` into `plugins/istio-headlamp-plugin/`, so `main.js` sits directly in that
+directory. `dev/dev.sh desktop` copies this layout to the desktop app's plugin directory and
+any extra paths you pass to it.
+
+### Local dev cluster
+
+Many production SSO roles cannot list Istio CRDs, so develop against a local cluster.
+`dev/kind-istio-ambient.sh` builds one: kind, Gateway API and Istio ambient, plus
+`dev/sample-istio-config.yaml`, which exercises every view and includes two deliberately
+broken resources (a `STATIC` ServiceEntry with no endpoints, and an L7 `AuthorizationPolicy`
+targeting a Service that opted out of its waypoint) so the warnings have something to catch.
+`dev/traffic-addons.sh` adds Istio's Prometheus addon and `dev/sample-traffic.yaml` for the
+Traffic Map.
+
+```sh
+./dev/dev.sh cluster   # once: kind + Istio ambient + samples
+./dev/dev.sh serve     # build and leave Headlamp running on :4466 (PROFILE=base adds /headlamp on :4467)
+./dev/dev.sh e2e       # own containers on :4476 and :4477/headlamp, runs e2e against both; extra args go to `playwright test`
+./dev/dev.sh down      # stop the containers
+```
+
+### Tests
+
+Logic that decides what the UI claims, such as which layer enforces a policy, whether a
+ServiceEntry routes nothing or how a host resolves, lives in `src/lib/` as pure functions
+with no Headlamp or React imports. Unit tests run it against fixtures captured from a real
+Istio ambient cluster:
+
+```sh
+npm test
+python3 scripts/capture-fixtures.py --context kind-istio-dev   # refresh fixtures
+```
+
+`e2e/` holds Playwright tests that load the built plugin into a real Headlamp and check the
+pages against the sample mesh. The **E2E** workflow runs them on every pull request that is
+ready for review; it does not run again on `main`, since a pull request merges only once it
+has passed on a branch up to date with `main`.
+
+### Layout
+
+```
+src/
+  resources/      Typed KubeObject subclasses, one file per Istio API group
+  registry/       Single source of truth: resource list -> sidebar, routes, columns, details
+  components/
+    common/       SpecTree (generic renderer), SpecSection, HostLink, Badges
+    detail/       Typed detail sections per resource
+  ambient/        Mesh Overview and Waypoints pages
+  integration/    Sections and columns added to Headlamp's built-in views
+  traffic/        Traffic Map page, its graph elements and side panel
+  lib/            Pure logic: parsing, mesh state, policy analysis, traffic graph and layout
+  stories/        Storybook stories
+  __tests__/      Unit tests and captured fixtures
+```
+
+Adding a resource means adding one entry to `src/registry/resources.tsx`; routes, sidebar
+entries, list columns and the detail page are all derived from it.
+
+## Releasing (maintainers)
+
+Only `eottabom` can run the official release and image publication jobs. Fork owners can
+run their own copies of the workflows, but their tokens cannot publish to this repository
+or its GHCR package. Keep write access limited to trusted maintainers: someone who can edit
+workflows on `main` can also change these checks.
+
+Run **Release** from `main` with the version without `v` and the source branch, `main` or
+`release/<version>`. For a selective release, create `release/<version>` from `main` before
+deferred changes land; if they already have, start from the last released tag and
+cherry-pick only the fixes to ship. The source branch must contain the latest release tag.
+The workflow verifies that branch, commits the version, tags it, publishes the release
+tarball and updates Artifact Hub metadata on `main`. After releasing from a release branch,
+merge it back into `main` so the next release finds the tag.
+
+The workflow then calls **Publish GitHub Package**, which publishes the same artifact to
+GHCR for `linux/amd64` and `linux/arm64`, tagged with the exact version and, for the newest
+stable release, `latest`. If that step fails after the release succeeded, rerun
+**Publish GitHub Package** with the same version; do not recreate the release. On first
+publication, set the package's visibility to **Public** so clusters can pull it without
+credentials.
+
+The changelog comes from commit subjects since the previous tag (see [Commits](#commits)),
+in both the GitHub release notes and Artifact Hub's `changes` list, so write them for users.

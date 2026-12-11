@@ -68,13 +68,9 @@ Keep any other files included in the package alongside these files.
 ### Headlamp in a cluster or container (GitHub Packages)
 
 The [GitHub Package](https://github.com/eottabom/istio-headlamp-plugin/pkgs/container/istio-headlamp-plugin)
-`ghcr.io/eottabom/istio-headlamp-plugin` contains the same built plugin at
-`/plugins/istio-headlamp-plugin`. Tags are release versions (see
-[Releases](https://github.com/eottabom/istio-headlamp-plugin/releases)) plus `latest`; pin a version in anything
-long-lived so a new release does not change your cluster unannounced. It is a plugin delivery image, not a Headlamp server.
-
-Add these fields to your Headlamp Deployment's Pod spec, retaining its existing image,
-arguments, credentials and other settings:
+`ghcr.io/eottabom/istio-headlamp-plugin` carries only the plugin, at
+`/plugins/istio-headlamp-plugin`. Tags are release versions plus `latest`; pin a version.
+Add it as an init container to your Headlamp Deployment:
 
 ```yaml
 spec:
@@ -99,69 +95,39 @@ spec:
           emptyDir: {}
 ```
 
-This is a Deployment fragment, not a standalone manifest. If you already mount a plugin
-volume, reuse it instead of replacing it. The init container copies the plugin before
-Headlamp starts; configure Headlamp with `-plugins-dir=/headlamp/plugins` to load it.
-
-For a local container, populate a directory with the package and mount it into Headlamp:
-
-```sh
-mkdir -p ./headlamp-plugins
-docker run --rm \
-  -v "$PWD/headlamp-plugins:/headlamp/plugins" \
-  ghcr.io/eottabom/istio-headlamp-plugin:latest # or a pinned version
-```
-
-Mount that directory at `/headlamp/plugins` in your Headlamp container. Alternatively,
-extract the release tarball into the same directory. See Headlamp's
-[deployment guide](https://headlamp.dev/docs/latest/development/plugins/building/)
-for plugin volumes and init containers.
+This is a fragment, not a whole manifest: keep your existing image, args and plugin volume.
+For a local container, run the image with a directory mounted at `/headlamp/plugins` and
+mount the same directory into Headlamp. See Headlamp's
+[deployment guide](https://headlamp.dev/docs/latest/development/plugins/building/).
 
 ### Plugin Catalog (desktop only)
 
 If your desktop app includes **Plugin Catalog**, you can also search there for **Istio**.
 This is a community plugin, so you may need to allow non-official plugins in the catalog.
 Check that the source is `eottabom/istio-headlamp-plugin` before installing.
-The **Plugins** settings page and the in-cluster UI are not the desktop Plugin Catalog.
-[Artifact Hub](https://artifacthub.io/packages/headlamp/istio-headlamp-plugin/istio-headlamp-plugin)
-indexes the package; its archive is hosted on GitHub Releases.
 
-### Build a package from source
-
-For development, use Node.js 22 and build the same installable archive:
-
-```sh
-git clone https://github.com/eottabom/istio-headlamp-plugin.git
-cd istio-headlamp-plugin
-npm ci
-npm run build
-npm run package
-```
-
-Install the resulting `eottabom-istio-headlamp-plugin-<version>.tar.gz` using the extraction
-steps above. When copying a build manually, copy the **contents** of `dist/` and
-`package.json` into `plugins/istio-headlamp-plugin/`; `main.js` must be directly inside
-that directory, not inside a nested `dist/` directory. `dev/dev.sh desktop` copies this
-layout to the desktop directory for your OS (see above) and any additional paths you pass to it.
+To build the package from source, see [CONTRIBUTING.md](.github/CONTRIBUTING.md#development).
 
 ### What it needs to read
 
-The plugin needs read access to:
+Read-only access is enough. The plugin reads:
 
 - **Istio APIs:** networking.istio.io, security.istio.io, telemetry.istio.io, extensions.istio.io
-- **Gateway API:** Gateway objects
-- **Kubernetes resources:** Namespaces, Services, Pods (an AuthorizationPolicy page with L7 attributes, or an AUDIT or CUSTOM action, reads the Pods it applies to, whose own labels or capture marks can differ from their namespace's: those its selector matches, every Pod of its namespace when it has none, or across the cluster for a selector in the mesh root namespace; where they cannot be listed, the page says the verdict comes from the namespace labels alone), Deployments and DaemonSets (ztunnel and istio-cni are looked up in every namespace an istiod is in, `istio-system` and `kube-system`), ReplicaSets (the Workloads page ties a Deployment's Pods through them; where they cannot be listed, a Deployment row with matching Pods is `Unknown`)
-- **Optional:** DaemonSets across namespaces, for the Mesh column to tell that no ztunnel runs for a Pod istio-cni redirected (the ztunnel chart installs into its release namespace). Without them, or when cluster settings limit the namespaces Headlamp lists, the Mesh column does not show `Ambient, no ztunnel`; other pages look for ztunnel only in the namespaces above.
-- **Optional:** Deployments across namespaces, to find the istiod control-plane namespace (such as `aks-istio-system` on the AKS add-on; an istiod scaled to zero is passed over once its Pods are gone; falls back to `istio-system`). Without them, unless a running istiod is found in `istio-system`, a ztunnel or istio-cni not found in `istio-system` or `kube-system` is shown as "cannot determine" rather than absent, since it may run next to istiod
-- **Optional:** ConfigMaps in that namespace, and in every other namespace a running istiod is found in (each istiod reads the mesh config of its own namespace), to find a custom mesh root namespace (Istio's default, `istio-system`, when no mesh config sets one, wherever istiod runs). Without them, or when the mesh configs name different roots, the root is unconfirmed: a policy in a namespace that may be the root, such as an ambient `AuthorizationPolicy` that may be mesh-wide, is shown as "cannot determine" rather than judged for one namespace
-- **Optional:** GatewayClasses (cluster-scoped), whose controller decides which Gateways are waypoints (`istio.io/mesh-controller`, whatever the class is called), and whose `istio.io/waypoint-for` label and inbound-binding annotation decide which traffic a waypoint takes and which listener admits Services from other namespaces. Without them no Gateway is confirmed as a waypoint, since a GatewayClass may give even a built-in class name another controller: Gateways are named as undecided, and policies they would carry are shown as unknown; a waypoint with no such label of its own, or whose listeners would admit a Service differently, is shown as unconfirmed, naming the GatewayClasses as what could not be read
-- **Optional:** MutatingWebhookConfigurations (cluster-scoped), to confirm that a sidecar injector selects a namespace. Without them, namespace labels alone decide sidecar mode, and the page says "sidecars, not verified". With them, the Services the injectors call and the Deployments and EndpointSlices in those namespaces show whether the istiod behind an injector is scaled to zero, or is meant to run with none of its Pods ready (they keep crashing or cannot be created; a rolling update or scale-up that keeps a Pod ready is not counted), with no ready endpoint on the port the webhook calls. For one that runs, the Namespace and Pod pages and the Overview list its Pods, where they can be, to say why (`CrashLoopBackOff`, `ImagePullBackOff`, `Error`, `Unschedulable`, ...); otherwise, and in table rows, the Deployment's reason is shown. New pods its webhook is called for are then rejected (`failurePolicy: Fail`), or start without a sidecar (`Ignore`) when no other injector is called for them, and AuthorizationPolicies there show "injector stopped", or "injector unavailable" when one of those istiods runs but is not available. A pod no injector's object selector matches is told a restart adds no sidecar. Where those lists cannot be read, or the only endpoint left is a Pod that is shutting down, the reason and the policy chip ("injector unconfirmed") say the check could not be made.
-- **Optional:** ControlPlaneRevisions (`mesh.cloud.google.com`) in `istio-system`, to recognise a GKE managed control plane (if that read is denied and no istiod is found, the overview says it cannot determine the control plane)
-- **Optional:** `get` on `services/proxy` in the namespace of each Prometheus-compatible service the Traffic Map tries: the one set for the cluster, the Prometheus plugin's, and the well-known ones found. Without it the map says it is not allowed to read Prometheus.
-- **Optional:** `get` on the Service `istio-system/prometheus`, for the Traffic Map to find Istio's Prometheus addon.
-- **Optional:** `list` on Services in all namespaces, for the Traffic Map to find the other well-known services. The request is narrowed by name and label, but RBAC cannot narrow a `list` that way: this is a cluster-wide Service `list`. Without it the map says it could not look and uses only the addresses set.
+- **Gateway API:** Gateways
+- **Kubernetes:** Namespaces, Services, Pods, Deployments, ReplicaSets and DaemonSets
 
-Views that cannot read something say so rather than guessing.
+Optional reads let a view confirm more:
+
+- **Deployments, DaemonSets and ConfigMaps in all namespaces:** find istiod, ztunnel,
+  istio-cni and a custom mesh root namespace outside `istio-system` and `kube-system`.
+- **GatewayClasses:** confirm which Gateways are waypoints and what traffic they take.
+- **MutatingWebhookConfigurations:** confirm that a sidecar injector selects a namespace,
+  and spot an injector whose istiod is stopped.
+- **ControlPlaneRevisions** (`mesh.cloud.google.com`): recognise a GKE managed control plane.
+- **Traffic Map:** `get` on `services/proxy` for the Prometheus service it reads, and a
+  cluster-wide Service `list` to find one by itself.
+
+A view that cannot read something says what it could not confirm rather than guessing.
 
 ## Features
 
@@ -196,58 +162,20 @@ Every page ends with a **Full spec** section, so nothing in the resource is ever
 
 ### Ambient mode
 
-- **Mesh Overview**: control-plane version, ztunnel and `istio-cni` DaemonSet health,
-  ambient vs sidecar namespace counts, installed Istio APIs. While the Namespace or CRD
-  list is still loading in any selected cluster, or cannot be read, the page says so
-  instead of showing an empty inventory. When some clusters cannot be read, the counts are
-  marked as not totals, clusters still loading are named apart from them, and the mode
-  reads `Ambient (sidecars unconfirmed)` until every namespace is read. With allowed
-  namespaces set in a cluster's settings, Headlamp lists only those there, and the counts
-  say the settings limit them.
-- **Waypoints**: every Gateway whose GatewayClass uses `istio.io/mesh-controller` (`istio-waypoint` by default), what it is enrolled for (resolved by
-  scanning `istio.io/use-waypoint` labels across namespaces and Services), the L7 policies
-  attached to its Gateway or, from the mesh root namespace, to its GatewayClass, and a
-  warning for waypoints nothing routes through.
-- **L7 enforcement check**: an `AuthorizationPolicy` using HTTP methods, paths, hosts or
-  JWT claims is checked against what actually enforces it. Two Istio rules decide this, and
-  both are easy to get wrong by hand:
-
-  - only a `targetRef` attaches a policy to a waypoint. A `selector`, or neither, leaves the
-    policy with whatever carries the workloads' traffic: their sidecars, which handle L7, or
-    ztunnel in an ambient namespace.
-  - ztunnel cannot evaluate L7, and what it does instead depends on the action. An ALLOW rule
-    with HTTP attributes never matches, so the traffic it would allow is **denied** unless
-    another rule or ALLOW policy allows it. A DENY rule loses its HTTP attributes, so it
-    **blocks nothing**, or **more than written** when a port is left; rules are OR'd, so another
-    rule may already cover the difference, and the page says so. `AUDIT` and `CUSTOM` policies
-    never reach ztunnel at all.
-  - a `targetRef` naming a Service with no waypoint behind it lands on nothing, and is not
-    passed to ztunnel either, so the policy is simply **not enforced** for that Service.
-
-  So the page names the enforcement point rather than guessing. A `use-waypoint` label is
-  checked against the Gateways that exist, because a typo in that label otherwise reads as
-  full coverage. When the mesh state, Services or Namespaces cannot be read, the page says
-  it cannot determine enforcement instead of assuming.
-
-  For example, a `DENY` policy with HTTP conditions, attached by `targetRef` to a Service that opted
-  out of its waypoint. The targetRef has no waypoint to land on, so nothing enforces the policy
-  and its conditions go unchecked.
-
-- **Mesh column**: Headlamp's own Pod and workload lists gain an `Ambient` / `Sidecar` /
-  `Out of mesh` column. A Pod counts as `Ambient` only once istio-cni marks it enrolled
-  (`ambient.istio.io/redirection=enabled`), not from its namespace label alone (on Istio 1.24
-  and earlier istio-cni also writes it when no ztunnel took the Pod). A yellow chip
-  warns about a Pod meant for ambient that ztunnel does not capture: `Ambient pending` when
-  istio-cni redirected it but no ztunnel accepted it (it cannot start, or its connections
-  fail), `Ambient, no ztunnel` when it is marked enrolled (`=enabled`) but no ztunnel DaemonSet
-  is found anywhere in the cluster, or every one found reports no ready Pod (removing ztunnel
-  leaves the redirection, so its connections fail if no ztunnel runs on its node), and
-  `Out of mesh` when istio-cni has not marked it. A Pod relabelled
-  `istio.io/dataplane-mode=none` stays `Ambient` until istio-cni drops its mark. `Not started` names a Pod still waiting for its IP that has no sidecar and is not
-  captured, and `Finished` one that Succeeded or Failed. A workload row shows the mode of the
-  running Pods it controls (a Deployment through its ReplicaSets), with a share such as `Sidecar 2/3` when they differ, in yellow when any of them
-  is not captured as asked or is redirected to a missing ztunnel. While more pages of a Pod list remain to load, Headlamp (v0.46) does
-  not watch it, so the column shows each Pod as it was when the page loaded.
+- **Mesh Overview**: control-plane version, ztunnel and `istio-cni` health, ambient and
+  sidecar namespace counts, installed Istio APIs. Counts from partial reads are labelled,
+  never shown as totals.
+- **Waypoints**: each waypoint, what is enrolled to it through `istio.io/use-waypoint`, the
+  L7 policies attached to it, and a warning for waypoints nothing routes through.
+- **L7 enforcement check**: an `AuthorizationPolicy` with HTTP attributes is checked
+  against what actually enforces it: a waypoint, a sidecar, ztunnel, or nothing. Under
+  ztunnel an ALLOW rule **denies** the traffic it meant to allow, and a DENY rule blocks
+  **nothing** or **more than written**. A `targetRef` to a Service with no waypoint is
+  **not enforced** at all. A misspelt `use-waypoint` label is caught too.
+- **Mesh column**: Headlamp's Pod and workload lists gain an `Ambient` / `Sidecar` /
+  `Out of mesh` column, from what istio-cni and the injector actually did, not from
+  namespace labels. A yellow chip flags a Pod meant for ambient that ztunnel does not
+  capture, and a workload row shows a split such as `Sidecar 2/3`.
 
 ![Waypoints](docs/images/waypoints.png)
 
@@ -323,116 +251,13 @@ apps, charts its last 24 h the same way.
 
 ## Compatibility
 
-- Headlamp v0.46 or later. Whether a list read everything a view needs is decided from how
-  Headlamp keeps each cluster's answers across namespaces, which v0.46 introduced; on older
-  releases a list can read as complete while a namespace is still loading.
+- Headlamp v0.46 or later; on older releases a list can read as complete while a namespace
+  is still loading.
 - Istio 1.2x and 1.3x. Each resource registers every API version Istio serves for it
   (`networking.istio.io/v1`, `/v1beta1`, `/v1alpha3`, …) and Headlamp falls back through them.
-- Sidebar entries appear only for CRDs actually installed in the cluster.
 - Works against sidecar-only meshes; ambient views explain themselves when ztunnel is absent.
 
-## Development
+## Contributing
 
-```sh
-npm install
-npm start          # watch build; open Headlamp desktop to see changes
-npm run tsc        # type check
-npm run lint       # lint
-npm run build      # production build
-npm run package    # tarball for distribution
-```
-
-### Local dev cluster
-
-The plugin needs a cluster where Istio CRDs are readable; many production SSO roles cannot
-list them. `dev/kind-istio-ambient.sh` builds one: kind + Gateway API + Istio ambient, plus
-`dev/sample-istio-config.yaml`, which exercises every view, including two deliberately
-broken resources (a `STATIC` ServiceEntry with no endpoints, an L7 `AuthorizationPolicy`
-targeting a Service that opted out of its waypoint) so the warnings have something to catch.
-`dev/traffic-addons.sh` adds what the Traffic Map reads: Istio's Prometheus addon, from the
-release of the istiod that runs, and `dev/sample-traffic.yaml`.
-
-```sh
-./dev/kind-istio-ambient.sh
-```
-
-### Tests
-
-The analysis that decides what the UI _claims_ about a resource lives in
-`src/lib/analyze.ts` and `src/lib/mesh.ts` as pure functions, with no Headlamp or React
-imports: which enforcement layer a policy needs, whether a ServiceEntry silently routes
-nothing, how a host string resolves. Tests run those against fixtures captured from a real
-Istio 1.30.1 ambient cluster, so they check behaviour against the shapes the API server
-actually returns:
-
-```sh
-npm test
-python3 scripts/capture-fixtures.py --context kind-istio-dev   # refresh fixtures
-```
-
-`e2e/` holds Playwright tests that load the built plugin into a real Headlamp and check the
-pages against the sample mesh: the Istio pages, the L7 enforcement warning, the sections
-added to Headlamp's own Service and Namespace pages, and the Traffic Map finding Istio's
-Prometheus, or saying that an address set does not answer. `dev/dev.sh e2e` starts Headlamp in Docker
-on the local dev cluster and runs them, first adding Prometheus and the sample traffic to a
-cluster built before they were part of the setup and waiting until Prometheus has Istio
-metrics; the **E2E** workflow does the same on every pull request that is ready for review. It does not run again on `main`, since a pull request can
-only merge once this check has passed on a branch that is up to date with `main`.
-
-```sh
-./dev/dev.sh cluster   # once: kind + Istio ambient + samples
-./dev/dev.sh serve     # build and leave Headlamp running on :4466 (PROFILE=base adds /headlamp on :4467)
-./dev/dev.sh e2e       # own containers on :4476 and :4477/headlamp, runs the tests against both; extra args go to `playwright test`
-./dev/dev.sh down      # stop the containers
-```
-
-`dev/e2e.sh` and `dev/deploy.sh` still work and call `dev.sh`.
-
-## Layout
-
-```
-src/
-  resources/      Typed KubeObject subclasses, one file per Istio API group
-  registry/       Single source of truth: resource list -> sidebar, routes, columns, details
-  components/
-    common/       SpecTree (generic renderer), SpecSection, HostLink, Badges
-    detail/       Typed detail sections per resource
-  ambient/        Mesh Overview and Waypoints pages
-  integration/    Sections and columns injected into Headlamp's built-in views
-  lib/            Host/FQDN parsing, mesh membership, CRD and mesh-status detection
-```
-
-Adding a resource means adding one entry to `src/registry/resources.tsx`; routes, sidebar
-entries, list columns and the detail page are all derived from it.
-
-## Releasing
-
-Only `eottabom` can execute the official release and image publication jobs. Run
-**Release** from `main` in this repository, choosing `main` or `release/<version>`
-as the source branch. Fork owners can run their own copies of the workflows,
-but their tokens cannot publish to this repository or its GHCR package. Keep
-repository write access limited to trusted maintainers: someone who can edit
-workflows on `main` can also change these checks.
-
-Run the **Release** workflow with the version without `v` and the source branch.
-For a selective release, create `release/<version>` from `main` before deferred
-changes land. If those changes are already on `main`, start from the last
-released tag and cherry-pick only the fixes to ship. If `main` still contains
-only the changes to ship, select `main` directly. The workflow requires the
-source branch to contain the latest release tag. It verifies that branch's code,
-commits the version and tags that commit on the source branch, publishes the
-release tarball, and updates Artifact Hub metadata on `main` without merging
-other branch changes. After releasing from a release branch, merge that branch
-back into `main` before the next release so the new tag is in `main`'s history.
-The workflow then calls **Publish GitHub Package** to publish the same artifact to GHCR for `linux/amd64`
-and `linux/arm64`. Container tags use the exact version (for example, `1.2.3`), and
-the newest stable release is also tagged `latest`.
-
-The changelog is built from commit subjects since the previous tag: `feat:` becomes
-_added_, `fix:` _fixed_ and `security:` _security_, in both the GitHub release notes and the
-`changes` list Artifact Hub shows in the catalogue. Write those subjects for users.
-
-If image publication fails after the release succeeds, rerun **Publish GitHub Package**
-with that existing release version; do not recreate the release. On first publication,
-set the package's visibility to **Public** in GitHub's package settings so clusters can
-pull it without registry credentials. The image's source label links it to this repository.
+Building from source, the local dev cluster, tests, the code layout and releasing are in
+[CONTRIBUTING.md](.github/CONTRIBUTING.md).

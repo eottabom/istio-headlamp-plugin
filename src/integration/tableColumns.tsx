@@ -2,11 +2,9 @@ import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Typography } from '@mui/material';
 import { MeshBadge } from '../components/common/Badges';
-import { useZtunnelPresence } from '../lib/detect';
 import { useSidecarInjectors } from '../lib/injection';
 import {
   ambientCaptureOf,
-  InjectorStateLike,
   namespaceOf,
   podMeshState,
   unsureOwnerState,
@@ -14,6 +12,7 @@ import {
   workloadPods,
 } from '../lib/mesh';
 import { readFor, requestOf } from '../lib/readScope';
+import { useSharedZtunnelPresence } from '../lib/sharedZtunnelPresence';
 import { useCoveredList, useReadScope } from '../lib/useReadScope';
 
 /**
@@ -32,23 +31,14 @@ function PodMeshCell({ pod }: { pod: KubeObject }) {
   const injectors = useSidecarInjectors(pod.cluster);
   // Only a pod istio-cni marked enrolled needs to know whether ztunnel runs:
   // the mark and the redirection stay when ztunnel is removed.
-  if (ambientCaptureOf(pod) === 'enabled') {
-    return <EnrolledPodMeshBadge pod={pod} namespace={ns} injectors={injectors} />;
-  }
-  return <MeshBadge state={podMeshState(pod, ns as any, injectors)} />;
-}
-
-function EnrolledPodMeshBadge({
-  pod,
-  namespace,
-  injectors,
-}: {
-  pod: KubeObject;
-  namespace: unknown;
-  injectors: InjectorStateLike;
-}) {
-  const ztunnel = useZtunnelPresence(pod.cluster);
-  return <MeshBadge state={podMeshState(pod, namespace as any, injectors, ztunnel)} />;
+  const enrolled = ambientCaptureOf(pod) === 'enabled';
+  const { presence, probe } = useSharedZtunnelPresence(pod.cluster, enrolled);
+  return (
+    <>
+      {probe}
+      <MeshBadge state={podMeshState(pod, ns as any, injectors, enrolled ? presence : undefined)} />
+    </>
+  );
 }
 
 function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
@@ -71,7 +61,7 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
     </Typography>
   );
   // A CronJob has no selector and never runs pods of its own.
-  if (!(workload.jsonData as any)?.spec?.selector) return dash;
+  const hasSelector = Boolean((workload.jsonData as any)?.spec?.selector);
 
   const scope = { cluster: workload.cluster, namespace: workload.metadata.namespace ?? '' };
   // Only a Deployment's pods are tied through a ReplicaSet.
@@ -85,23 +75,27 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
           limitFor
         )
       : 'complete';
-  const { pods: own, unsure } = pods
-    ? workloadPods(workload, pods, {
-        items: replicaSets,
-        complete: replicaSetRead === 'complete',
-      })
-    : { pods: [], unsure: 0 };
+  const { pods: own, unsure } =
+    hasSelector && pods
+      ? workloadPods(workload, pods, {
+          items: replicaSets,
+          complete: replicaSetRead === 'complete',
+        })
+      : { pods: [], unsure: 0 };
+  const enrolled = unsure === 0 && own.some(pod => ambientCaptureOf(pod) === 'enabled');
+  const { presence, probe } = useSharedZtunnelPresence(workload.cluster, enrolled);
+
+  if (!hasSelector) return dash;
   if (unsure > 0) {
     return <MeshBadge state={unsureOwnerState(unsure, replicaSetRead === 'loading')} />;
   }
-  if (own.some(pod => ambientCaptureOf(pod) === 'enabled')) {
+  if (enrolled) {
+    const state = workloadMeshState(own, ns as any, injectors, presence);
     return (
-      <EnrolledWorkloadMeshBadge
-        cluster={workload.cluster}
-        pods={own}
-        namespace={ns}
-        injectors={injectors}
-      />
+      <>
+        {probe}
+        {state && <MeshBadge state={state} />}
+      </>
     );
   }
   const state = pods && workloadMeshState(own, ns as any, injectors);
@@ -119,22 +113,6 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
     return <MeshBadge state={{ mode: 'unknown', reason: 'pods still loading' }} />;
   }
   return dash;
-}
-
-function EnrolledWorkloadMeshBadge({
-  cluster,
-  pods,
-  namespace,
-  injectors,
-}: {
-  cluster?: string;
-  pods: KubeObject[];
-  namespace: unknown;
-  injectors: InjectorStateLike;
-}) {
-  const ztunnel = useZtunnelPresence(cluster);
-  const state = workloadMeshState(pods, namespace as any, injectors, ztunnel);
-  return state ? <MeshBadge state={state} /> : null;
 }
 
 /**

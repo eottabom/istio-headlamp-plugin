@@ -7,7 +7,7 @@
 import dagre from '@dagrejs/dagre';
 import { TrafficGraph } from './trafficGraph';
 
-// Node size of Headlamp's Map, a little taller for names on two lines.
+// Node size of Headlamp's Map, a little taller for a line of rates under the name.
 export const NODE_W = 220;
 export const NODE_H = 80;
 /** Margin of a namespace box around its workloads, and the room for its title. */
@@ -90,6 +90,8 @@ const END_LEAN = 1.5;
 const LEAN_OUT: Span = [0.3, 1.5];
 const LEAN_IN: Span = [0.8, 1.5];
 const SIDE_PAD = 16;
+/** Room a straight edge keeps around the nodes it passes. */
+const STRAIGHT_PAD = 14;
 /** Room a rate label takes. */
 export const LABEL_W = 76;
 export const LABEL_H = 24;
@@ -262,7 +264,7 @@ export function layoutGraph(graph: TrafficGraph): Layout {
   for (const list of byTarget.values()) {
     list.sort((a, b) => a.x - b.x || a.id.localeCompare(b.id));
     const gap = Math.min(END_GAP, END_SPAN / Math.max(list.length - 1, 1));
-    // With its stroke, an arrowhead is a pixel wider than this: two more keep them apart.
+    // An arrowhead is no wider than this: two more keep them apart.
     const arrow = Math.max(Math.min(ARROW, gap - 2), ARROW_MIN);
     // Side by side and leaning alike, arrowheads are gap * cos(lean) apart: they lean no
     // more than keeps that wide enough, and not at all where it is not.
@@ -458,6 +460,17 @@ export function layoutGraph(graph: TrafficGraph): Layout {
   const cardBoxes = [...nodes.values()].map(p => ({ ...p, w: NODE_W, h: NODE_H }));
   // A namespace title is drawn above the edges, and so above their rates too.
   const titles = [...groups.values()].map(b => ({ ...b, h: BOX_TITLE }));
+  // What a straight edge keeps clear of: nodes and namespace boxes, with room around them.
+  const roomy = [
+    ...[...nodes].map(([id, p]) => ({ id, ...p, w: NODE_W, h: NODE_H })),
+    ...[...groups].map(([id, b]) => ({ id, ...b })),
+  ].map(b => ({
+    id: b.id,
+    x: b.x - STRAIGHT_PAD,
+    y: b.y - STRAIGHT_PAD,
+    w: b.w + 2 * STRAIGHT_PAD,
+    h: b.h + 2 * STRAIGHT_PAD,
+  }));
   for (const e of graph.edges) {
     const plan = plans.get(e.id)!;
     const port = ports.get(e.id);
@@ -467,12 +480,12 @@ export function layoutGraph(graph: TrafficGraph): Layout {
       ...cardBoxes,
       ...[...groups].filter(([id]) => !own.includes(id)).map(([, b]) => b),
     ];
-    const crossed = (samples: Point[]) => {
+    const crossedOf = (of: Box[], samples: Point[]) => {
       // Only the walls in reach of the samples, for speed: a map has many.
       const xs = samples.map(p => p.x);
       const ys = samples.map(p => p.y);
       const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
-      return walls.filter(
+      return of.filter(
         w =>
           w.x < x1 &&
           w.x + w.w > x0 &&
@@ -483,6 +496,7 @@ export function layoutGraph(graph: TrafficGraph): Layout {
           )
       );
     };
+    const crossed = (samples: Point[]) => crossedOf(walls, samples);
     const lane = (p: Pass): Lane => {
       const { x, span } = lanes.get(`${e.id}@${p.key}`)!;
       const room = Math.max(Math.min(x - p.gap[0], p.gap[1] - x), 0);
@@ -493,7 +507,28 @@ export function layoutGraph(graph: TrafficGraph): Layout {
     let lean: [number, number] = [0, 0];
     let base = target;
     let tip = { x: target.x, y: target.y + end.arrow };
-    if (plan.way === 'down') {
+    // Forward, it goes straight where nothing is in the way: no other node and no box of
+    // another namespace, with room around them. Its slope stays within END_LEAN and the
+    // lean its target allows beside the edges arriving there, and in each row it passes
+    // it stays inside the lane it holds there, apart from the edges beside it.
+    const slope = (tip.x - source.x) / (tip.y - source.y);
+    const at = (y: number) => source.x + slope * (y - source.y);
+    const straight =
+      plan.way === 'down' &&
+      Math.abs(slope) <= Math.min(END_LEAN, end.lean) &&
+      plan.rows.every(p => {
+        const { span } = lane(p);
+        return [p.y, p.y + NODE_H].every(y => at(y) >= span[0] && at(y) <= span[1]);
+      }) &&
+      !crossedOf(
+        roomy.filter(b => b.id !== e.source && b.id !== e.target && !own.includes(b.id)),
+        sampleSegment({ a: source, c1: source, c2: tip, b: tip })
+      ).length;
+    if (straight) {
+      via = [];
+      lean = [slope, slope];
+      base = { x: tip.x - slope * end.arrow, y: target.y };
+    } else if (plan.way === 'down') {
       // It leans out of its source towards the first row it passes, and into its target
       // from the last; the tip of its arrowhead stays where it was, the line ends behind.
       const rows = plan.rows.map(lane);
@@ -832,18 +867,53 @@ export function edgePath(
   return draw(source, climb([source, ...via, target], lean));
 }
 
-/** An edge as TrafficEdgeView draws it: its line, its arrowhead and places for its rate. */
-export function drawRoute({ from, tip, via, arrow, ends }: Route) {
+/** Thinnest and widest edge line, px. */
+const EDGE_WIDTH: [number, number] = [1.5, 2.5];
+
+/** How many tenfold steps below the busiest edge still get wider than the thinnest. */
+const WIDTH_DECADES = 3;
+
+/**
+ * The width of an edge by its rate: the busiest edge drawn is widest, and each tenfold
+ * step below it a third of the way thinner, down to the thinnest.
+ */
+export function edgeWidth(rate: number, maxRate: number): number {
+  const [thin, wide] = EDGE_WIDTH;
+  if (!(maxRate > 0) || !(rate > 0)) return thin;
+  const share = Math.log10(Math.min(rate, maxRate) / maxRate) / WIDTH_DECADES + 1;
+  return thin + (wide - thin) * Math.max(share, 0);
+}
+
+/**
+ * Length and width of an arrowhead on a line `width` px wide, within `arrow`, the room the
+ * layout keeps for it beside the others arriving on its target: the thinnest line gets
+ * 85% of it, the widest all of it. Longer, a leaning arrowhead would reach its neighbour.
+ */
+export function arrowSize(arrow: number, width: number): { length: number; width: number } {
+  const [thin, wide] = EDGE_WIDTH;
+  const grow = Math.min(Math.max((width - thin) / (wide - thin), 0), 1);
+  const length = arrow * (0.85 + 0.15 * grow);
+  return { length, width: 0.84 * length };
+}
+
+/**
+ * An edge as TrafficEdgeView draws it, `width` px wide: its line, its arrowhead and places
+ * for its rate.
+ */
+export function drawRoute({ from, tip, via, arrow, ends }: Route, width = EDGE_WIDTH[0]) {
   const down = tip.y > from.y ? 1 : -1;
   const lean = ends[1];
-  // The line stops where the arrowhead starts, so it does not blunt the tip.
-  const base = { x: tip.x - lean * arrow, y: tip.y - down * arrow };
-  const { path, spots } = edgePath(from, base, via, ends);
-  // The arrowhead points the way the line comes in, its back a pixel into the line.
   const n = Math.hypot(1, lean);
   const d = { x: lean / n, y: down / n };
-  const back = { x: base.x - d.x, y: base.y - d.y };
-  const side = { x: (-d.y * arrow) / 2, y: (d.x * arrow) / 2 };
+  const size = arrowSize(arrow, width);
+  // The line stops a pixel inside the arrowhead, so it neither blunts the tip nor shows a
+  // gap.
+  const stop = size.length - 1;
+  const base = { x: tip.x - d.x * stop, y: tip.y - d.y * stop };
+  const { path, spots } = edgePath(from, base, via, ends);
+  // The arrowhead points the way the line comes in.
+  const back = { x: tip.x - d.x * size.length, y: tip.y - d.y * size.length };
+  const side = { x: (-d.y * size.width) / 2, y: (d.x * size.width) / 2 };
   const head = `M ${f(back.x - side.x)},${f(back.y - side.y)} L ${f(tip.x)},${f(tip.y)} L ${f(
     back.x + side.x
   )},${f(back.y + side.y)} Z`;

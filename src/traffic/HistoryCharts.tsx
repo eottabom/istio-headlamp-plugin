@@ -15,9 +15,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { EdgeKind } from '../lib/trafficGraph';
+import { EDGE_KINDS, EdgeKind } from '../lib/trafficGraph';
 import { formatRate, HistoryPoint, Security, withNow } from '../lib/trafficParse';
-import { EDGE_KINDS, EDGE_TEXT, edgeStyle } from './elements';
+import { EDGE_TEXT, edgeStyle } from './elements';
 import { TrafficHistory } from './useTrafficHistory';
 
 const time = (t: number) =>
@@ -95,7 +95,7 @@ function Chart(props: { title: string; points: HistoryPoint[]; kinds: Set<EdgeKi
             }}
           />
           {shown.map(k => {
-            const look = edgeStyle(k, theme);
+            const look = edgeStyle(k, theme, 1.5);
             return (
               <Line
                 key={k}

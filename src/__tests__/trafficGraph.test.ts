@@ -13,6 +13,7 @@ import {
   isApp,
   levelOf,
   neighbourhood,
+  nodeTotals,
   nodeTraffic,
   openedNamespace,
   structureKey,
@@ -409,5 +410,114 @@ describe('bySecurity', () => {
       { kind: 'unknown' as const, rate: 4 },
     ];
     expect(bySecurity(rows)).toEqual({ mtls: 5, 'no-mtls': 0, unknown: 4 });
+  });
+});
+
+describe('nodeTotals', () => {
+  const wl = { ...top, groupBy: 'workload' as const };
+
+  it('counts what the panel counts, flows Hide and Fold leave out included', () => {
+    const flows: Flow[] = [
+      flow('a/x', 'b/y', 'mtls', 100),
+      flow('a/x', 'b/y', 'no-mtls', 0.5),
+      flow('b/y', OUTSIDE_OUT, 'unknown', 3),
+    ];
+    const hiding = { ...wl, minShare: 0.01 };
+    const g = buildGraph(flows, hiding);
+    expect(g.edges.map(e => e.id)).not.toContain('a/x>b/y:no-mtls');
+    const t = nodeTotals(flows, hiding, g.nodes).get('b/y')!;
+    expect(t).toEqual({
+      inRate: 100.5,
+      outRate: 3,
+      security: { mtls: 100, 'no-mtls': 0.5, unknown: 3 },
+    });
+  });
+
+  // One pass for all nodes, against the panel's count node by node.
+  it('agrees with the panel on every node, folds and apps included', () => {
+    const flows: Flow[] = [
+      ...Array.from({ length: 12 }, (_, i) => flow('a/x', `c/p${i}`, 'mtls', i + 1)),
+      ...Array.from({ length: 12 }, (_, i) => flow(`d/q${i}`, 'a/x', 'no-mtls', 2)),
+      { ...flow('shop/web-v1', 'shop/db', 'unknown', 4), sourceApp: 'web' },
+      { ...flow('shop/web-v2', 'shop/db', 'mtls', 1), sourceApp: 'web' },
+      flow(OUTSIDE_IN, 'a/x', 'no-mtls', 5),
+      flow('a/x', 'a/x', 'mtls', 9),
+    ];
+    const views: GraphView[] = [
+      { ...wl, foldOver: 10 },
+      { ...top, groupBy: 'app', foldOver: 10 },
+      { ...inside('a'), foldOver: 10 },
+      top,
+    ];
+    for (const view of views) {
+      const g = buildGraph(flows, view);
+      const totals = nodeTotals(flows, view, g.nodes);
+      for (const n of g.nodes) {
+        const panel = nodeTraffic(flows, view, n);
+        expect(totals.get(n.id), n.id).toEqual({
+          inRate: panel.inRate,
+          outRate: panel.outRate,
+          security: bySecurity([...panel.in, ...panel.out]),
+        });
+      }
+    }
+  });
+
+  it('gives a fold node the side it holds only', () => {
+    const flows: Flow[] = Array.from({ length: 12 }, (_, i) => flow('a/x', `c/p${i}`, 'mtls', 1));
+    const folding = { ...wl, foldOver: 10 };
+    const g = buildGraph(flows, folding);
+    const t = nodeTotals(flows, folding, g.nodes).get(foldId('a/x', 'out'))!;
+    expect([t.inRate, t.outRate]).toEqual([0, 12]);
+  });
+
+  it('follows the security chips', () => {
+    const flows: Flow[] = [flow('a/x', 'b/y', 'mtls', 2), flow('a/x', 'b/y', 'no-mtls', 1)];
+    const mtlsOnly = { ...wl, kinds: new Set<EdgeKind>(['mtls']) };
+    const g = buildGraph(flows, mtlsOnly);
+    expect(nodeTotals(flows, mtlsOnly, g.nodes).get('b/y')!.security).toEqual({
+      mtls: 2,
+      'no-mtls': 0,
+      unknown: 0,
+    });
+  });
+
+  // Random flows with fractional rates, in every grouping, with folds, Hide and chips, so
+  // a rule changed on one side shows on the other.
+  it('agrees with the panel on random graphs', () => {
+    let seed = 11;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const kinds: Flow['security'][] = ['mtls', 'no-mtls', 'unknown'];
+    const peer = () => `n${Math.floor(rnd() * 4)}/w${Math.floor(rnd() * 6)}`;
+    for (let run = 0; run < 40; run++) {
+      const flows: Flow[] = Array.from({ length: 5 + Math.floor(rnd() * 40) }, () => {
+        const f = flow(
+          rnd() < 0.1 ? OUTSIDE_IN : peer(),
+          peer(),
+          kinds[Math.floor(rnd() * 3)],
+          rnd() * 1000
+        );
+        return rnd() < 0.3 ? { ...f, sourceApp: `app${Math.floor(rnd() * 2)}` } : f;
+      });
+      const shown = new Set(kinds.filter(() => rnd() < 0.8));
+      const views: GraphView[] = [
+        { ...top, kinds: shown, foldOver: 3 },
+        { ...top, groupBy: 'app', foldOver: 3, minShare: 0.05 },
+        { ...inside('n0', 'n1'), kinds: shown, foldOver: 3, minShare: 0.05 },
+        inside('n2'),
+      ];
+      for (const view of views) {
+        const g = buildGraph(flows, view);
+        const totals = nodeTotals(flows, view, g.nodes);
+        for (const n of g.nodes) {
+          const panel = nodeTraffic(flows, view, n);
+          const t = totals.get(n.id)!;
+          const want = bySecurity([...panel.in, ...panel.out]);
+          expect(t.inRate, n.id).toBeCloseTo(panel.inRate, 6);
+          expect(t.outRate, n.id).toBeCloseTo(panel.outRate, 6);
+          for (const k of kinds) expect(t.security[k], `${n.id} ${k}`).toBeCloseTo(want[k], 6);
+        }
+      }
+    }
   });
 });

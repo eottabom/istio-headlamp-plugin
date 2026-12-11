@@ -115,6 +115,16 @@ function drawnEnds(f: Flow, view: GraphView): [string, string] {
   ];
 }
 
+/**
+ * The nodes a flow is drawn between, as the map, the panel and the cards count it; null
+ * where its kind is hidden or it stays inside one node: a loop says nothing.
+ */
+function drawnFlow(f: Flow, view: GraphView): [string, string] | null {
+  if (!view.kinds.has(f.security)) return null;
+  const ends = drawnEnds(f, view);
+  return ends[0] === ends[1] ? null : ends;
+}
+
 function nodeOf(id: string): TrafficNode {
   if (isOutside(id)) {
     return { id, kind: id === OUTSIDE_IN ? 'outside-in' : 'outside-out', name: 'Outside the mesh' };
@@ -135,12 +145,11 @@ export function buildGraph(flows: Flow[], view: GraphView): TrafficGraph {
 
   const add = (f: Flow) => {
     const kind = f.security;
-    if (!view.kinds.has(kind)) return;
+    const drawn = drawnFlow(f, view);
+    if (!drawn) return;
+    const [s, t] = drawn;
     const source = appOf(f.source, f.sourceApp, view);
     const target = appOf(f.target, f.targetApp, view);
-    const [s, t] = drawnEnds(f, view);
-    // Traffic inside one node is not drawn: a loop says nothing.
-    if (s === t) return;
     for (const [peer, id] of [
       [source, s],
       [target, t],
@@ -346,9 +355,9 @@ export function nodeTraffic(flows: Flow[], view: GraphView, node: TrafficNode): 
   const self = (drawn: string) =>
     drawn === node.id || (!!node.opened && drawn.includes('/') && namespaceOf(drawn) === node.id);
   for (const f of flows) {
-    if (!view.kinds.has(f.security)) continue;
-    const [s, t] = drawnEnds(f, view);
-    if (s === t) continue;
+    const drawn = drawnFlow(f, view);
+    if (!drawn) continue;
+    const [s, t] = drawn;
     if (fold) {
       if (fold.side === 'out' && s === fold.node && members.has(t))
         add('out', t, f.security, f.bytesPerSec);
@@ -416,4 +425,59 @@ export function historyTarget(node: TrafficNode, view: GraphView): HistoryTarget
     target.peers = [...view.namespaces].sort();
   }
   return target;
+}
+
+/** The edge kinds, in the order of the filter chips, the legend, the rings and the panel's charts. */
+export const EDGE_KINDS: EdgeKind[] = ['mtls', 'no-mtls', 'unknown'];
+
+/** What a node's card shows: the totals of its side panel. */
+export interface NodeTotals {
+  /** Bytes per second. */
+  inRate: number;
+  outRate: number;
+  /** Bytes per second of each security, in and out together. */
+  security: Record<EdgeKind, number>;
+}
+
+/**
+ * The totals of each node, counted as its panel counts them (nodeTraffic): with the
+ * security chips shown, before Fold and Hide, so a card and its panel agree. One pass
+ * over the flows for all nodes, where nodeTraffic would take one per node.
+ */
+export function nodeTotals(
+  flows: Flow[],
+  view: GraphView,
+  nodes: TrafficNode[]
+): Map<string, NodeTotals> {
+  const totals = new Map<string, NodeTotals>();
+  for (const n of nodes)
+    totals.set(n.id, { inRate: 0, outRate: 0, security: { mtls: 0, 'no-mtls': 0, unknown: 0 } });
+  const add = (id: string | undefined, side: 'in' | 'out', kind: EdgeKind, rate: number) => {
+    const t = id === undefined ? undefined : totals.get(id);
+    if (!t) return;
+    if (side === 'in') t.inRate += rate;
+    else t.outRate += rate;
+    t.security[kind] += rate;
+  };
+  // A fold node holds the peers of one node on one side: by `side:node`.
+  const folds = new Map(
+    nodes
+      .filter(n => n.foldOf)
+      .map(n => [
+        `${n.foldOf!.side}:${n.foldOf!.node}`,
+        { id: n.id, peers: new Set(n.foldOf!.peers) },
+      ])
+  );
+  for (const f of flows) {
+    const drawn = drawnFlow(f, view);
+    if (!drawn) continue;
+    const [s, t] = drawn;
+    add(t, 'in', f.security, f.bytesPerSec);
+    add(s, 'out', f.security, f.bytesPerSec);
+    const out = folds.get(`out:${s}`);
+    if (out?.peers.has(t)) add(out.id, 'out', f.security, f.bytesPerSec);
+    const into = folds.get(`in:${t}`);
+    if (into?.peers.has(s)) add(into.id, 'in', f.security, f.bytesPerSec);
+  }
+  return totals;
 }

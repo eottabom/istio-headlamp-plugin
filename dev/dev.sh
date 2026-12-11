@@ -46,6 +46,10 @@ prepare() {
   # Done before touching the plugin so a missing cluster fails early. The
   # folders themselves are kept: deleting them would orphan the bind mounts.
   kind get kubeconfig --name "$CLUSTER" --internal >"$DEV_DIR/kube/config"
+  # The same cluster under a second name, which Headlamp lists as another
+  # cluster: the tests select both to check that each map reads its own.
+  kubectl config set-context "kind-${CLUSTER}-b" --cluster "kind-${CLUSTER}" \
+    --user "kind-${CLUSTER}" --kubeconfig "$DEV_DIR/kube/config" >/dev/null
   rm -rf "$DEV_DIR/plugins/istio-headlamp-plugin"
   install_to "$DEV_DIR/plugins/istio-headlamp-plugin"
   chmod -R a+rX "$DEV_DIR"

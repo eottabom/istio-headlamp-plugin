@@ -4,13 +4,14 @@
  * flows the map already read; only the pods of a workload are read on top.
  */
 import { Icon } from '@iconify/react';
-import { Activity, ApiProxy, K8s, Router, Utils } from '@kinvolk/headlamp-plugin/lib';
+import { Activity, ApiProxy, K8s, Router } from '@kinvolk/headlamp-plugin/lib';
+import { Link } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import {
   Box,
   Button,
   Chip,
   IconButton,
-  Link,
+  Link as MuiLink,
   Table,
   TableBody,
   TableCell,
@@ -22,7 +23,7 @@ import {
 import { useTheme } from '@mui/material/styles';
 import { Fragment, ReactNode, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
-import { Link as RouterLink, useHistory } from 'react-router-dom';
+import { useHistory } from 'react-router-dom';
 import { selectorText } from '../lib/injectionParse';
 import { podMode } from '../lib/mesh';
 import { podFinished } from '../lib/podPhase';
@@ -86,13 +87,15 @@ const LOOKUP_TEXT = {
  * no known kind: it is looked up on click, one GET per kind, until one is found or a
  * read answers other than "not found".
  */
-function PeerLink({ peer, workloads }: { peer: string; workloads: Workloads }) {
+function PeerLink(props: { peer: string; cluster: string; workloads: Workloads }) {
+  const { peer, cluster, workloads } = props;
   const history = useHistory();
+  const selected = K8s.useSelectedClusters();
   const [state, setState] = useState<'idle' | 'looking' | keyof typeof LOOKUP_TEXT>('idle');
   if (isOutside(peer)) return <>Outside the mesh</>;
   if (!peer.includes('/')) {
     return (
-      <Link component={RouterLink} to={Router.createRouteURL('namespace', { name: peer })}>
+      <Link routeName="namespace" params={{ name: peer }} activeCluster={cluster}>
         {peer}
       </Link>
     );
@@ -103,20 +106,21 @@ function PeerLink({ peer, workloads }: { peer: string; workloads: Workloads }) {
   const known = workloads.get(peer);
   if (known) {
     return (
-      <Link component={RouterLink} to={Router.createRouteURL(known.kind, { namespace, name })}>
+      <Link routeName={known.kind} params={{ namespace, name }} activeCluster={cluster}>
         {peer}
       </Link>
     );
   }
+  // As activeCluster does on a Link: the map's cluster first, the selection kept.
+  const clusterParam = [cluster, ...selected.filter(c => c !== cluster)].join('+');
   const open = async () => {
     setState('looking');
-    const cluster = Utils.getCluster() ?? undefined;
     for (const k of WORKLOAD_KINDS) {
       try {
         await ApiProxy.clusterRequest(`/${k.api}/namespaces/${namespace}/${k.plural}/${name}`, {
           cluster,
         });
-        history.push(Router.createRouteURL(k.route, { namespace, name }));
+        history.push(Router.createRouteURL(k.route, { namespace, name, cluster: clusterParam }));
         return;
       } catch (e) {
         const failure = readFailure(e as { status?: number });
@@ -131,10 +135,10 @@ function PeerLink({ peer, workloads }: { peer: string; workloads: Workloads }) {
   const why = state === 'idle' || state === 'looking' ? '' : LOOKUP_TEXT[state];
   return (
     <Tooltip title={why}>
-      <Link component="button" onClick={open} sx={{ textAlign: 'left' }}>
+      <MuiLink component="button" onClick={open} sx={{ textAlign: 'left' }}>
         {peer}
         {state === 'looking' ? '…' : ''}
-      </Link>
+      </MuiLink>
     </Tooltip>
   );
 }
@@ -142,10 +146,12 @@ function PeerLink({ peer, workloads }: { peer: string; workloads: Workloads }) {
 function PeerTable(props: {
   title?: string;
   rows: PeerRow[];
+  /** The cluster of the map: its links, lookups and pods are there. */
+  cluster: string;
   workloads: Workloads;
   onLocate?: (peer: string) => void;
 }) {
-  const { title, rows, workloads, onLocate } = props;
+  const { title, rows, cluster, workloads, onLocate } = props;
   // Under the width of Peer, Security and Rate on one line, as on a phone, the chip goes
   // under the peer's name, so the name keeps the width of the Security column.
   return (
@@ -179,7 +185,7 @@ function PeerTable(props: {
               <TableRow key={`${r.peer}|${r.kind}`}>
                 <TableCell sx={{ overflowWrap: 'anywhere' }}>
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                    <PeerLink peer={r.peer} workloads={workloads} />
+                    <PeerLink peer={r.peer} cluster={cluster} workloads={workloads} />
                     {onLocate && (
                       <IconButton
                         size="small"
@@ -213,8 +219,9 @@ function PeerTable(props: {
 }
 
 /** The running pods of a workload and how they are in the mesh, e.g. `2, ambient`. */
-function Pods({ workload }: { workload: any }) {
+function Pods({ cluster, workload }: { cluster: string; workload: any }) {
   const { query, list } = useCoveredList(K8s.ResourceClasses.Pod, {
+    cluster,
     namespace: workload.metadata.namespace,
     labelSelector: selectorText(workload?.jsonData?.spec?.selector ?? {}),
   });
@@ -260,20 +267,29 @@ function Rows({ rows }: { rows: { name: string; value: ReactNode }[] }) {
   );
 }
 
-const ACTIVITY_ID = 'istio-traffic-map-details';
+/** The activity of a cluster's map. */
+const activityId = (cluster: string) => `istio-traffic-map-details-${cluster}`;
+
+/** Closes the side panel of a cluster's map, as when its map is folded away. */
+export function closeDetails(cluster: string) {
+  Activity.close(activityId(cluster));
+}
 
 /**
  * Shows the details of the selection in a Headlamp activity, set up as Headlamp sets up
  * the details of a Pod or a Service: where its settings put details (right by default),
  * temporary until clicked into, so a click elsewhere closes it, and minimized by
  * Headlamp when the page changes. The viewer can dock it, go full screen or minimize
- * it. The content follows the selection; closing it clears the selection.
+ * it. The content follows the selection; closing it clears the selection. Each
+ * cluster's map has its own.
  */
 export function useDetailsActivity(
+  cluster: string,
   panel: { title: string; content: ReactNode } | null,
   onClosed: () => void
 ) {
-  const open = useSelector((s: any) => !!s.activity?.activities?.[ACTIVITY_ID]);
+  const id = activityId(cluster);
+  const open = useSelector((s: any) => !!s.activity?.activities?.[id]);
   const location = useSelector((s: any) => s.drawerMode?.detailsDrawerLocation ?? 'split-right');
   // Back on the map after another page, nothing is selected any more: it is closed.
   const launched = useRef(open);
@@ -284,18 +300,18 @@ export function useDetailsActivity(
       return;
     }
     if (!panel) {
-      if (launched.current) Activity.close(ACTIVITY_ID);
+      if (launched.current) Activity.close(id);
       launched.current = false;
       return;
     }
     const content = <Box sx={{ p: 2 }}>{panel.content}</Box>;
     if (launched.current) {
-      Activity.update(ACTIVITY_ID, { title: panel.title, content });
+      Activity.update(id, { title: panel.title, content });
       return;
     }
     launched.current = true;
     Activity.launch({
-      id: ACTIVITY_ID,
+      id,
       // Headlamp's kind for resource details; not in this version's types yet.
       ...({ kind: 'details' } as {}),
       title: panel.title,
@@ -303,7 +319,7 @@ export function useDetailsActivity(
       location,
       temporary: true,
       icon: <Icon icon="mdi:transit-connection-variant" width="100%" height="100%" />,
-      cluster: Utils.getCluster() ?? undefined,
+      cluster,
     });
   });
 }
@@ -311,6 +327,8 @@ export function useDetailsActivity(
 export function NodeDetails(props: {
   node: TrafficNode;
   traffic: NodeTraffic;
+  /** The cluster of the map: its links, lookups and pods are there. */
+  cluster: string;
   workloads: Workloads;
   onOpenNamespace: (namespace: string) => void;
   onUnfold: (foldId: string) => void;
@@ -318,11 +336,11 @@ export function NodeDetails(props: {
   /** The 24 h chart of one direction, drawn at the top of its column. */
   history?: (dir: 'in' | 'out') => ReactNode;
 }) {
-  const { node, traffic, workloads } = props;
+  const { node, traffic, cluster, workloads } = props;
   const workloadList = (
     <Box sx={{ display: 'flex', flexDirection: 'column' }}>
       {traffic.workloads.map(w => (
-        <PeerLink key={w} peer={w} workloads={workloads} />
+        <PeerLink key={w} peer={w} cluster={cluster} workloads={workloads} />
       ))}
     </Box>
   );
@@ -331,7 +349,7 @@ export function NodeDetails(props: {
   if (fold) {
     rows.push({
       name: fold.side === 'out' ? 'Destinations of' : 'Sources of',
-      value: <PeerLink peer={fold.node} workloads={workloads} />,
+      value: <PeerLink peer={fold.node} cluster={cluster} workloads={workloads} />,
     });
   } else if (node.app) {
     rows.push({ name: 'App', value: `${node.namespace}/${node.name}` });
@@ -340,11 +358,14 @@ export function NodeDetails(props: {
     const object = workloads.get(node.id);
     rows.push({
       name: object?.kind ?? 'Workload',
-      value: <PeerLink peer={node.id} workloads={workloads} />,
+      value: <PeerLink peer={node.id} cluster={cluster} workloads={workloads} />,
     });
-    if (object) rows.push({ name: 'Pods', value: <Pods workload={object} /> });
+    if (object) rows.push({ name: 'Pods', value: <Pods cluster={cluster} workload={object} /> });
   } else if (node.kind === 'namespace') {
-    rows.push({ name: 'Namespace', value: <PeerLink peer={node.id} workloads={workloads} /> });
+    rows.push({
+      name: 'Namespace',
+      value: <PeerLink peer={node.id} cluster={cluster} workloads={workloads} />,
+    });
     if (node.opened) rows.push({ name: 'Workloads', value: workloadList });
     else if (node.count) rows.push({ name: 'Workloads', value: node.count });
   } else {
@@ -381,7 +402,12 @@ export function NodeDetails(props: {
         </Button>
       )}
       {fold ? (
-        <PeerTable title="Peers" rows={traffic[fold.side]} workloads={workloads} />
+        <PeerTable
+          title="Peers"
+          rows={traffic[fold.side]}
+          cluster={cluster}
+          workloads={workloads}
+        />
       ) : (
         // In and Out side by side when each gets the width of its peer table (Peer,
         // Security and Rate on one line), one above the other otherwise, each with its
@@ -400,7 +426,12 @@ export function NodeDetails(props: {
                 {dir === 'in' ? 'In' : 'Out'}
               </Typography>
               {props.history?.(dir)}
-              <PeerTable rows={traffic[dir]} workloads={workloads} onLocate={props.onLocate} />
+              <PeerTable
+                rows={traffic[dir]}
+                cluster={cluster}
+                workloads={workloads}
+                onLocate={props.onLocate}
+              />
             </Box>
           ))}
         </Box>
@@ -412,13 +443,15 @@ export function NodeDetails(props: {
 export function EdgeDetails(props: {
   edge: TrafficEdge;
   rows: FlowRow[];
+  /** The cluster of the map: its links, lookups and pods are there. */
+  cluster: string;
   workloads: Workloads;
   /** The 24 h chart of the edge, below its rows. */
   history?: ReactNode;
 }) {
-  const { edge, rows, workloads } = props;
+  const { edge, rows, cluster, workloads } = props;
   const end = (id: string) =>
-    isFold(id) ? 'Folded peers' : <PeerLink peer={id} workloads={workloads} />;
+    isFold(id) ? 'Folded peers' : <PeerLink peer={id} cluster={cluster} workloads={workloads} />;
   return (
     <>
       <Rows
@@ -446,10 +479,10 @@ export function EdgeDetails(props: {
             {rows.map(r => (
               <TableRow key={`${r.source}>${r.target}`}>
                 <TableCell sx={{ overflowWrap: 'anywhere' }}>
-                  <PeerLink peer={r.source} workloads={workloads} />
+                  <PeerLink peer={r.source} cluster={cluster} workloads={workloads} />
                 </TableCell>
                 <TableCell sx={{ overflowWrap: 'anywhere' }}>
-                  <PeerLink peer={r.target} workloads={workloads} />
+                  <PeerLink peer={r.target} cluster={cluster} workloads={workloads} />
                 </TableCell>
                 <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
                   {formatRate(r.rate)}

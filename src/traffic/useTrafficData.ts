@@ -1,4 +1,3 @@
-import { Utils } from '@kinvolk/headlamp-plugin/lib';
 import { useCallback, useEffect, useState } from 'react';
 import { forgetPrometheus, promQuery } from '../lib/prometheus';
 import { Flow, flowsFromResult } from '../lib/trafficParse';
@@ -20,17 +19,17 @@ const CACHE_MS = 60_000;
 const cache = new Map<string, { at: number; data: TrafficData }>();
 
 /**
- * Traffic between namespaces, or between workloads: those of `namespaces`, or of the
- * whole cluster when none is given. One query per read; nothing reads again until
- * `refresh`, or the level, the namespaces or the window change.
+ * Traffic in `cluster` between namespaces, or between workloads: those of `namespaces`,
+ * or of the whole cluster when none is given. One query per read; nothing reads again
+ * until `refresh`, or the level, the namespaces or the window change.
  */
 export function useTrafficData(
+  cluster: string,
   prefix: string | null,
   level: 'namespace' | 'workload',
   namespaces: string[],
   window: Window
 ) {
-  const cluster = Utils.getCluster() ?? '';
   const key = `${cluster}|${prefix}|${level}|${namespaces.join(',')}|${window}`;
   const [state, setState] = useState({ key: '', data: EMPTY });
 

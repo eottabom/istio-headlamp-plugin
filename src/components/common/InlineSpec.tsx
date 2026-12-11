@@ -1,5 +1,5 @@
 import { Box, Typography } from '@mui/material';
-import { humanizeKey } from './SpecTree';
+import { DATA_KEY_MAPS, humanizeKey } from './SpecTree';
 
 /**
  * A flattened, one-line-per-leaf rendering of a spec fragment.
@@ -23,7 +23,7 @@ interface Leaf {
 }
 
 export function InlineSpec({ value, maxDepth = 4 }: InlineSpecProps) {
-  const leaves = flatten(value, '', maxDepth);
+  const leaves = flatten(value, '', maxDepth, false);
 
   if (leaves.length === 0) {
     return (
@@ -60,7 +60,12 @@ export function InlineSpec({ value, maxDepth = 4 }: InlineSpecProps) {
   );
 }
 
-function flatten(value: unknown, prefix: string, depth: number): Leaf[] {
+/**
+ * Exported for the tests: the one-line paths and values of `InlineSpec`.
+ * `verbatimKeys` is set below a map keyed by a header or a parameter name, so
+ * those keys stay as written (`headers.x-user-id.exact`).
+ */
+export function flatten(value: unknown, prefix: string, depth: number, verbatimKeys = false): Leaf[] {
   if (value === null || value === undefined) return [];
 
   if (Array.isArray(value)) {
@@ -68,16 +73,24 @@ function flatten(value: unknown, prefix: string, depth: number): Leaf[] {
     if (value.every(v => v === null || typeof v !== 'object')) {
       return [{ path: prefix || 'items', value: value.join(', ') }];
     }
-    return value.flatMap((v, i) => flatten(v, prefix ? `${prefix}[${i}]` : `[${i}]`, depth - 1));
+    return value.flatMap((v, i) =>
+      flatten(v, prefix ? `${prefix}[${i}]` : `[${i}]`, depth - 1, verbatimKeys)
+    );
   }
 
   if (typeof value === 'object') {
     if (depth <= 0) return [{ path: prefix || '…', value: JSON.stringify(value) }];
     return Object.entries(value as Record<string, unknown>)
       .filter(([, v]) => v !== undefined)
-      .flatMap(([k, v]) =>
-        flatten(v, prefix ? `${prefix}.${humanizeKeyPath(k)}` : humanizeKeyPath(k), depth - 1)
-      );
+      .flatMap(([k, v]) => {
+        const name = verbatimKeys ? k : humanizeKeyPath(k);
+        return flatten(
+          v,
+          prefix ? `${prefix}.${name}` : name,
+          depth - 1,
+          verbatimKeys || DATA_KEY_MAPS.has(k)
+        );
+      });
   }
 
   return [{ path: prefix || 'value', value: String(value) }];

@@ -15,11 +15,21 @@ export interface SpecTreeProps {
   collapseDepth?: number;
   /** Internal: current nesting depth. */
   depth?: number;
+  /**
+   * Internal: keys below are user data, not schema fields, so they render as
+   * written. Set for the maps keyed by a header or a parameter name.
+   */
+  verbatimKeys?: boolean;
 }
 
 const MAX_DEPTH = 12;
 
-export function SpecTree({ value, collapseDepth = 3, depth = 0 }: SpecTreeProps) {
+export function SpecTree({
+  value,
+  collapseDepth = 3,
+  depth = 0,
+  verbatimKeys = false,
+}: SpecTreeProps) {
   if (depth > MAX_DEPTH) {
     return <Mono>…</Mono>;
   }
@@ -27,7 +37,14 @@ export function SpecTree({ value, collapseDepth = 3, depth = 0 }: SpecTreeProps)
     return <Muted>—</Muted>;
   }
   if (Array.isArray(value)) {
-    return <ArrayNode items={value} collapseDepth={collapseDepth} depth={depth} />;
+    return (
+      <ArrayNode
+        items={value}
+        collapseDepth={collapseDepth}
+        depth={depth}
+        verbatimKeys={verbatimKeys}
+      />
+    );
   }
   if (typeof value === 'object') {
     return (
@@ -35,6 +52,7 @@ export function SpecTree({ value, collapseDepth = 3, depth = 0 }: SpecTreeProps)
         obj={value as Record<string, unknown>}
         collapseDepth={collapseDepth}
         depth={depth}
+        verbatimKeys={verbatimKeys}
       />
     );
   }
@@ -117,6 +135,22 @@ function ScalarList({ items }: { items: unknown[] }) {
  * indentation to show a flat list of key=value pairs, and their keys must not
  * be prettified (`app` is a label name, not the word "App").
  */
+/**
+ * Maps keyed by a name the user wrote -- a header, a query parameter, a label
+ * of the source or a tag of the telemetry. The keys below one of these are
+ * data, so they render as written even when their value is an object
+ * (`headers: {x-user-id: {exact: 1}}`), in both views.
+ */
+export const DATA_KEY_MAPS = new Set([
+  'headers',
+  'withoutHeaders',
+  'set',
+  'add',
+  'queryParams',
+  'sourceLabels',
+  'customTags',
+]);
+
 const FREE_FORM_MAPS = new Set([
   'labels',
   'matchLabels',
@@ -147,8 +181,12 @@ function MapChips({ map }: { map: Record<string, unknown> }) {
  * value. A chain of single-key objects collapses into one heading, so the
  * shape stays visible without the reader walking down a staircase.
  */
-function flattenChain(key: string, value: unknown): { label: string; value: unknown } {
-  let label = humanizeKey(key);
+function flattenChain(
+  key: string,
+  value: unknown,
+  verbatimKeys: boolean
+): { label: string; value: unknown } {
+  let label = verbatimKeys ? key : humanizeKey(key);
   let current = value;
   while (
     current !== null &&
@@ -159,7 +197,8 @@ function flattenChain(key: string, value: unknown): { label: string; value: unkn
     const [childKey, childValue] = Object.entries(current as Record<string, unknown>)[0];
     if (childValue === null || typeof childValue !== 'object' || Array.isArray(childValue)) break;
     if (FREE_FORM_MAPS.has(childKey) && isFlatMap(childValue)) break;
-    label = `${label} › ${humanizeKey(childKey)}`;
+    if (DATA_KEY_MAPS.has(childKey)) break;
+    label = `${label} › ${verbatimKeys ? childKey : humanizeKey(childKey)}`;
     current = childValue;
   }
   return { label, value: current };
@@ -233,7 +272,14 @@ const TABLE_MAX_COLUMNS = 6;
  * stack of collapsed nodes made the reader open each one to compare fields
  * that line up perfectly in columns.
  */
-function ObjectTable({ items }: { items: Record<string, unknown>[] }) {
+function ObjectTable({
+  items,
+  verbatimKeys,
+}: {
+  items: Record<string, unknown>[];
+  verbatimKeys: boolean;
+}) {
+  const label = (key: string) => (verbatimKeys ? key : humanizeKey(key));
   const columns = [...new Set(items.flatMap(item => Object.keys(item)))];
   return (
     <Box sx={{ overflowX: 'auto' }}>
@@ -254,7 +300,7 @@ function ObjectTable({ items }: { items: Record<string, unknown>[] }) {
                 }}
               >
                 <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
-                  {humanizeKey(column)}
+                  {label(column)}
                 </Typography>
               </Box>
             ))}
@@ -284,10 +330,12 @@ function ArrayNode({
   items,
   collapseDepth,
   depth,
+  verbatimKeys,
 }: {
   items: unknown[];
   collapseDepth: number;
   depth: number;
+  verbatimKeys: boolean;
 }) {
   if (items.length === 0) {
     return <Muted>(empty list)</Muted>;
@@ -299,12 +347,19 @@ function ArrayNode({
   // One entry needs no numbering: the parent heading already names it, and
   // "Match > Item 1 > ..." is a click and a level for nothing.
   if (items.length === 1) {
-    return <SpecTree value={items[0]} collapseDepth={collapseDepth} depth={depth} />;
+    return (
+      <SpecTree
+        value={items[0]}
+        collapseDepth={collapseDepth}
+        depth={depth}
+        verbatimKeys={verbatimKeys}
+      />
+    );
   }
   if (items.every(isRowLike)) {
     const columns = new Set(items.flatMap(item => Object.keys(item)));
     if (columns.size <= TABLE_MAX_COLUMNS) {
-      return <ObjectTable items={items as Record<string, unknown>[]} />;
+      return <ObjectTable items={items as Record<string, unknown>[]} verbatimKeys={verbatimKeys} />;
     }
   }
   return (
@@ -315,7 +370,12 @@ function ArrayNode({
           label={summarise(item, i)}
           startOpen={depth < collapseDepth && items.length <= 8}
         >
-          <SpecTree value={item} collapseDepth={collapseDepth} depth={depth + 1} />
+          <SpecTree
+            value={item}
+            collapseDepth={collapseDepth}
+            depth={depth + 1}
+            verbatimKeys={verbatimKeys}
+          />
         </Nested>
       ))}
     </Box>
@@ -326,11 +386,16 @@ function ObjectNode({
   obj,
   collapseDepth,
   depth,
+  verbatimKeys,
 }: {
   obj: Record<string, unknown>;
   collapseDepth: number;
   depth: number;
+  verbatimKeys: boolean;
 }) {
+  const label = (key: string) => (verbatimKeys ? key : humanizeKey(key));
+  /** Keys below a data map are data, so the whole subtree renders as written. */
+  const childVerbatim = (key: string) => DATA_KEY_MAPS.has(key);
   const entries = Object.entries(obj).filter(([, v]) => v !== undefined);
   if (entries.length === 0) {
     return <Muted>(empty)</Muted>;
@@ -350,7 +415,7 @@ function ObjectNode({
           return (
             <Box key={key} sx={{ display: 'contents' }}>
               <Typography variant="body2" color="text.secondary" sx={{ pt: 0.25 }}>
-                {humanizeKey(key)}
+                {label(key)}
               </Typography>
               <Box sx={{ minWidth: 0 }}>
                 <MapChips map={val} />
@@ -369,7 +434,7 @@ function ObjectNode({
           return (
             <Box key={key} sx={{ display: 'contents' }}>
               <Typography variant="body2" color="text.secondary" sx={{ pt: 0.25 }}>
-                {humanizeKey(key)}
+                {label(key)}
               </Typography>
               <Box sx={{ minWidth: 0 }}>
                 <ScalarList items={val} />
@@ -379,12 +444,35 @@ function ObjectNode({
         }
 
         const isComplex = val !== null && typeof val === 'object';
+
+        // A header or parameter map keeps its keys as written, whatever the
+        // values are, so it renders as its own node with verbatim keys.
+        if (isComplex && DATA_KEY_MAPS.has(key)) {
+          return (
+            <Box key={key} sx={{ gridColumn: '1 / -1' }}>
+              <Nested label={label(key)} startOpen={depth < collapseDepth}>
+                <SpecTree
+                  value={val}
+                  collapseDepth={collapseDepth}
+                  depth={depth + 1}
+                  verbatimKeys
+                />
+              </Nested>
+            </Box>
+          );
+        }
+
         if (isComplex) {
-          const chain = flattenChain(key, val);
+          const chain = flattenChain(key, val, verbatimKeys);
           return (
             <Box key={key} sx={{ gridColumn: '1 / -1' }}>
               <Nested label={chain.label} startOpen={depth < collapseDepth}>
-                <SpecTree value={chain.value} collapseDepth={collapseDepth} depth={depth + 1} />
+                <SpecTree
+                  value={chain.value}
+                  collapseDepth={collapseDepth}
+                  depth={depth + 1}
+                  verbatimKeys={childVerbatim(key)}
+                />
               </Nested>
             </Box>
           );
@@ -392,7 +480,7 @@ function ObjectNode({
         return (
           <Box key={key} sx={{ display: 'contents' }}>
             <Typography variant="body2" color="text.secondary" sx={{ pt: 0.25 }}>
-              {humanizeKey(key)}
+              {label(key)}
             </Typography>
             <Box sx={{ minWidth: 0 }}>
               <Scalar value={val} />

@@ -395,7 +395,7 @@ function ObjectNode({
 }) {
   const label = (key: string) => (verbatimKeys ? key : humanizeKey(key));
   /** Keys below a data map are data, so the whole subtree renders as written. */
-  const childVerbatim = (key: string) => verbatimKeys || DATA_KEY_MAPS.has(key);
+  const childVerbatim = (key: string) => DATA_KEY_MAPS.has(key);
   const entries = Object.entries(obj).filter(([, v]) => v !== undefined);
   if (entries.length === 0) {
     return <Muted>(empty)</Muted>;

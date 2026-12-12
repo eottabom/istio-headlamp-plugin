@@ -76,4 +76,27 @@ describe('data keys in the spec views', () => {
     const leaves = flatten({ customTags: { 'my-tag': { literal: { value: 'dev' } } } }, '', 6);
     expect(leaves.map(leaf => leaf.path)).toContain('customtags.my-tag.literal.value');
   });
+
+  it('keeps the custom tag name but formats schema fields below it in the tree', () => {
+    const { container } = render(
+      createElement(SpecTree, {
+        value: { customTags: { 'my-tag': { environment: { defaultValue: 'dev' } } } },
+        collapseDepth: 6,
+      })
+    );
+    expect(container.textContent).toContain('my-tag');
+    expect(container.textContent).toContain('Default Value');
+    expect(container.textContent).not.toContain('defaultValue');
+  });
+
+  it('keeps the custom tag name but formats schema fields below it inline', () => {
+    const leaves = flatten(
+      { customTags: { 'my-tag': { environment: { defaultValue: 'dev' } } } },
+      '',
+      6
+    );
+    const paths = leaves.map(leaf => leaf.path);
+    expect(paths).toContain('customtags.my-tag.environment.defaultvalue');
+    expect(paths).not.toContain('customtags.my-tag.environment.defaultValue');
+  });
 });

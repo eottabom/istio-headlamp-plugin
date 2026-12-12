@@ -88,7 +88,7 @@ export function flatten(value: unknown, prefix: string, depth: number, verbatimK
           v,
           prefix ? `${prefix}.${name}` : name,
           depth - 1,
-          verbatimKeys || DATA_KEY_MAPS.has(k)
+          DATA_KEY_MAPS.has(k)
         );
       });
   }

@@ -17,6 +17,9 @@ const BYTES = [
 ];
 const WL =
   'source_workload_namespace, source_workload, destination_workload_namespace, destination_workload';
+const CLUSTERS = 'source_cluster, destination_cluster';
+/** The pair a source report is matched on: its workloads and their clusters. */
+const PAIR = `unless on (${WL}, ${CLUSTERS})`;
 
 describe('traffic queries', () => {
   const ns = namespaceTrafficQuery('5m');
@@ -24,11 +27,11 @@ describe('traffic queries', () => {
 
   it('aggregate in Prometheus: namespace pairs, or workload pairs', () => {
     expect(ns).toMatch(
-      /^sum by \(source_workload_namespace, destination_workload_namespace, connection_security_policy, reporter\)/
+      /^sum by \(source_workload_namespace, destination_workload_namespace, source_cluster, destination_cluster, connection_security_policy, reporter\)/
     );
     expect(
       wl.startsWith(
-        `sum by (${WL}, source_app, destination_app, connection_security_policy, reporter)`
+        `sum by (${WL}, ${CLUSTERS}, source_app, destination_app, connection_security_policy, reporter)`
       )
     ).toBe(true);
     expect(ns).not.toMatch(/^sum by \([^)]*source_app/);
@@ -43,7 +46,7 @@ describe('traffic queries', () => {
   });
 
   it('keep source reports only for pairs no destination reports, in any byte metric', () => {
-    const [kept, dropIf] = ns.split(`unless on (${WL})`);
+    const [kept, dropIf] = ns.split(PAIR);
     expect(dropIf).toBeDefined();
     for (const m of BYTES) {
       expect(dropIf).toContain(`${m}{reporter="destination"`);
@@ -72,8 +75,10 @@ describe('history query', () => {
   const cut = wl.indexOf('"dir", "in"');
   const [inSide, outSide] = [wl.slice(0, cut + 11), wl.slice(cut + 11)];
 
-  it('reads In and Out of the node in one query, by policy and reporter, tagged with dir', () => {
-    expect(inSide).toMatch(/^label_replace\(sum by \(connection_security_policy, reporter\)/);
+  it('reads In and Out of the node in one query, by policy, reporter and clusters, tagged with dir', () => {
+    expect(inSide).toMatch(
+      /^label_replace\(sum by \(connection_security_policy, reporter, source_cluster, destination_cluster, self\)/
+    );
     expect(inSide).toContain('"dir", "in"');
     expect(outSide).toContain('"dir", "out"');
     expect(inSide).toContain('destination_workload_namespace="shop", destination_workload="web"');
@@ -82,33 +87,33 @@ describe('history query', () => {
   });
 
   it('counts a flow once, as the map does', () => {
-    expect(count(inSide, `unless on (${WL})`)).toBe(1);
+    expect(count(inSide, PAIR)).toBe(1);
     expect(count(inSide, 'reporter="source"')).toBe(4);
   });
 
-  it('picks an app by label, and leaves a namespace its own traffic out', () => {
+  it('picks an app by label, and a namespace by its name alone', () => {
     expect(historyQuery({ namespace: 'shop', app: 'web' })).toContain('destination_app="web"');
-    const ns = historyQuery({ namespace: 'shop' });
-    expect(ns).toContain(
-      'destination_workload_namespace="shop", source_workload_namespace!="shop"'
-    );
+    expect(historyQuery({ namespace: 'shop' })).not.toContain('!=');
     expect(historyQuery({ namespace: 'a"b' })).toContain('"a\\"b"');
   });
 
-  it('leaves out the traffic of a workload or an app with itself, as the map does', () => {
+  // A namesake in another cluster is a peer the map draws, so nothing is left out by name.
+  it('tags the traffic of a node with its namesakes, for the parser to sort by cluster', () => {
+    expect(wl).not.toContain('vector(1)');
     expect(inSide).toContain(
-      'unless on (source_workload_namespace, source_workload) ' +
-        'label_replace(label_replace(vector(1), "source_workload_namespace", "shop", "", ""), ' +
-        '"source_workload", "web", "", "")'
+      '"peer", "/", "source_workload_namespace", "source_workload"), "self", "1", "peer", "shop/web")'
     );
     expect(outSide).toContain(
-      'unless on (destination_workload_namespace, destination_workload) label_replace('
+      '"peer", "/", "destination_workload_namespace", "destination_workload"), "self", "1", "peer", "shop/web")'
     );
     const app = historyQuery({ namespace: 'shop', app: 'web' });
-    expect(app).toContain('unless on (source_workload_namespace, source_app)');
-    expect(app).toContain('"destination_app", "web", "", "")');
-    expect(historyQuery({ namespace: 'shop' })).not.toContain('vector(1)');
-    expect(flowHistoryQuery({ namespace: 'a' }, { namespace: 'b' })).not.toContain('vector(1)');
+    expect(app).toContain(
+      '"source_workload_namespace", "source_app"), "self", "1", "peer", "shop/web")'
+    );
+    expect(historyQuery({ namespace: 'my.ns' })).toContain(
+      '"self", "1", "source_workload_namespace", "my\\\\.ns")'
+    );
+    expect(flowHistoryQuery({ namespace: 'a' }, { namespace: 'b' })).not.toContain('"self"');
   });
 
   it('keeps a node outside the selection to its peers in it', () => {
@@ -120,7 +125,7 @@ describe('history query', () => {
       'source_workload_namespace="mon", source_workload="api", destination_workload_namespace=~"pay|shop"'
     );
     const ns = historyQuery({ namespace: 'mon', peers: ['shop'] });
-    expect(ns).toContain('source_workload_namespace!="mon", source_workload_namespace=~"shop"');
+    expect(ns).toContain('destination_workload_namespace="mon", source_workload_namespace=~"shop"');
     const edge = flowHistoryQuery({ namespace: 'mon', peers: ['shop'] }, { namespace: 'shop' });
     expect(edge).not.toContain('=~');
   });
@@ -133,14 +138,17 @@ describe('history query', () => {
 describe('flow history query', () => {
   const q = flowHistoryQuery({ namespace: 'shop', workload: 'web' }, { namespace: 'b' });
 
-  it('reads one edge, both ends in every selector, tagged as In', () => {
-    expect(q).toMatch(/^label_replace\(sum by \(connection_security_policy, reporter\)/);
+  it('reads one edge, both ends in every selector, tagged as In of an edge', () => {
+    expect(q).toMatch(
+      /^label_replace\(label_replace\(sum by \(connection_security_policy, reporter, source_cluster, destination_cluster\)/
+    );
     expect(q).toContain(
       'source_workload_namespace="shop", source_workload="web", destination_workload_namespace="b"'
     );
     expect(q).not.toContain('!=');
     expect(q).toContain('"dir", "in"');
-    expect(count(q, `unless on (${WL})`)).toBe(1);
+    expect(q).toContain('"edge", "true"');
+    expect(count(q, PAIR)).toBe(1);
     expect(count(q, '(')).toBe(count(q, ')'));
   });
 });

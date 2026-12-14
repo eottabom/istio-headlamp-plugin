@@ -684,6 +684,47 @@ test('the Traffic Map side panel shows a node, its peers and its last 24 h', asy
   await expect(node('loadgen').getByRole('img', { name: /% of the traffic shown$/ })).toBeVisible();
 });
 
+// kind runs one cluster: its Prometheus answers are edited so that the calls of the
+// edge namespace into web come from a cluster `east` of the mesh, as a remote peer's
+// would.
+test('the Traffic Map draws a peer of another cluster apart, without its links', async ({
+  page,
+}) => {
+  test.setTimeout(150_000);
+  await page.route(
+    url => url.pathname.endsWith('/proxy/api/v1/query'),
+    async route => {
+      const response = await route.fetch();
+      const body = await response.json();
+      for (const s of body.data?.result ?? []) {
+        const m = s.metric ?? {};
+        if (m.reporter === 'destination' && m.source_workload_namespace === 'edge') {
+          m.source_cluster = 'east';
+        }
+      }
+      await route.fulfill({ response, json: body });
+    }
+  );
+  await go(page, '/istio/traffic-map');
+  const node = (name: string) =>
+    page.locator('.react-flow__node').filter({ hasText: name }).first();
+  await expect(async () => {
+    await page.reload();
+    await expect(node('Other cluster')).toBeVisible({ timeout: 10_000 });
+  }).toPass({ timeout: 120_000 });
+  await expect(node('Other cluster')).toContainText('east');
+
+  await node('Other cluster').click();
+  const remote = page.getByRole('complementary', { name: 'east' });
+  await expect(remote.getByText('Workloads of another cluster of the mesh')).toBeVisible();
+
+  // Its peers name it without a link: a workload here of the same name is another one.
+  await node('web').click();
+  const web = page.getByRole('complementary', { name: 'web' });
+  await expect(web.getByText('Cluster east', { exact: true })).toBeVisible();
+  await expect(web.getByRole('link', { name: 'Cluster east' })).toHaveCount(0);
+});
+
 // dev.sh lists the cluster a second time as `${CLUSTER}-b`. With an address that does
 // not answer set for that name only, only its map says so, and the other one draws.
 test('the Traffic Map draws one map per selected cluster, from its own Prometheus', async ({

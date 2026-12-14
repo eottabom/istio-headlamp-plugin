@@ -231,7 +231,9 @@ to it fails; after a failure, opening the map again looks again. A refresh costs
 one query, aggregated in Prometheus; nothing refreshes by itself.
 
 With several clusters selected, each gets its own map, Prometheus and side panel;
-clicking a cluster's name folds its map and stops its reads.
+clicking a cluster's name folds its map and stops its reads. A peer that Istio
+reports in another cluster is drawn as one node named by its cluster ID, with no
+link. Each map expects a Prometheus holding its own cluster's metrics only.
 
 The map opens on the traffic between namespaces. Selecting namespaces, or
 double-clicking one, shows their workloads and the workloads they talk to.

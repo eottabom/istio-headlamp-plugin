@@ -9,7 +9,7 @@
  *
  * Kept free of Headlamp and React imports so it can be tested without a cluster.
  */
-import { Flow, isOutside, OUTSIDE_IN, Security } from './trafficParse';
+import { Flow, isOutside, isRemote, OUTSIDE_IN, remoteCluster, Security } from './trafficParse';
 import type { HistoryTarget } from './trafficQuery';
 
 export type EdgeKind = Security;
@@ -22,7 +22,7 @@ export type GroupBy = 'namespace' | 'workload' | 'app';
 
 export interface TrafficNode {
   id: string;
-  kind: 'namespace' | 'workload' | 'outside-in' | 'outside-out' | 'fold';
+  kind: 'namespace' | 'workload' | 'outside-in' | 'outside-out' | 'remote' | 'fold';
   name: string;
   /** The namespace of a workload, drawn as a box around it. */
   namespace?: string;
@@ -96,7 +96,9 @@ export function levelOf(view: GraphView): 'namespace' | 'workload' {
 
 /** A peer as drawn: grouped by namespace, peers outside the selection fold into it. */
 export function shownAs(peer: string, view: GraphView): string {
-  if (isOutside(peer) || (view.groupBy ?? 'namespace') !== 'namespace') return peer;
+  if (isOutside(peer) || isRemote(peer) || (view.groupBy ?? 'namespace') !== 'namespace') {
+    return peer;
+  }
   return view.namespaces.has(namespaceOf(peer)) ? peer : namespaceOf(peer);
 }
 
@@ -129,6 +131,8 @@ function nodeOf(id: string): TrafficNode {
   if (isOutside(id)) {
     return { id, kind: id === OUTSIDE_IN ? 'outside-in' : 'outside-out', name: 'Outside the mesh' };
   }
+  // Named by its Istio cluster ID, which may differ from Headlamp's name for it.
+  if (isRemote(id)) return { id, kind: 'remote', name: remoteCluster(id) };
   if (isApp(id)) {
     const [namespace, name] = id.split(APP);
     return { id, kind: 'workload', name, namespace, app: true };
@@ -408,7 +412,7 @@ export function edgeFlows(flows: Flow[], view: GraphView, g: TrafficGraph, edge:
 }
 
 /**
- * What the 24 h history reads for a node; null for fold and outside nodes. A node
+ * What the 24 h history reads for a node; null for fold, outside and remote nodes. A node
  * outside the selected namespaces is drawn with its traffic with them only, and its
  * history reads that traffic only.
  */

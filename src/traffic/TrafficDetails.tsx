@@ -37,7 +37,14 @@ import {
   TrafficEdge,
   TrafficNode,
 } from '../lib/trafficGraph';
-import { formatRate, isOutside, OUTSIDE_IN } from '../lib/trafficParse';
+import {
+  formatRate,
+  isOutside,
+  isRemote,
+  OUTSIDE_IN,
+  peerLabel,
+  remoteCluster,
+} from '../lib/trafficParse';
 import { useCoveredList } from '../lib/useReadScope';
 import { EDGE_TEXT, edgeStyle } from './elements';
 
@@ -102,7 +109,8 @@ function PeerLink(props: { peer: string; cluster: string; workloads: Workloads }
       lookup.current++;
     };
   }, [peer, cluster]);
-  if (isOutside(peer)) return <>Outside the mesh</>;
+  // Not in this cluster: a workload here of the same name is another one.
+  if (isOutside(peer) || isRemote(peer)) return <>{peerLabel(peer)}</>;
   if (!peer.includes('/')) {
     return (
       <Link routeName="namespace" params={{ name: peer }} activeCluster={cluster}>
@@ -209,9 +217,7 @@ function PeerTable(props: {
                       <IconButton
                         size="small"
                         title="Show on the map"
-                        aria-label={`Show ${
-                          isOutside(r.peer) ? 'Outside the mesh' : r.peer
-                        } on the map`}
+                        aria-label={`Show ${peerLabel(r.peer)} on the map`}
                         onClick={() => onLocate(r.peer)}
                       >
                         <Icon icon="mdi:crosshairs-gps" width="16px" />
@@ -387,6 +393,9 @@ export function NodeDetails(props: {
     });
     if (node.opened) rows.push({ name: 'Workloads', value: workloadList });
     else if (node.count) rows.push({ name: 'Workloads', value: node.count });
+  } else if (node.kind === 'remote') {
+    rows.push({ name: 'Cluster', value: remoteCluster(node.id) });
+    rows.push({ name: 'Peers', value: 'Workloads of another cluster of the mesh' });
   } else {
     rows.push({
       name: 'Peers',

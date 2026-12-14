@@ -18,7 +18,7 @@ import {
   openedNamespace,
   structureKey,
 } from '../lib/trafficGraph';
-import { Flow, OUTSIDE_IN, OUTSIDE_OUT } from '../lib/trafficParse';
+import { Flow, OUTSIDE_IN, OUTSIDE_OUT, remoteId } from '../lib/trafficParse';
 
 const all = new Set<EdgeKind>(['mtls', 'no-mtls', 'unknown']);
 const top: GraphView = { namespaces: new Set(), kinds: all };
@@ -53,6 +53,17 @@ describe('buildGraph at the namespace level', () => {
       `${OUTSIDE_IN}>b:no-mtls`,
       `b>${OUTSIDE_OUT}:no-mtls`,
     ]);
+  });
+
+  it('draws another cluster as one node, whatever the grouping, with no history', () => {
+    const b = remoteId('b');
+    const flows = [flow(b, 'shop/web', 'mtls'), flow('shop/api', b, 'mtls')];
+    for (const view of [top, inside('shop'), { ...top, groupBy: 'app' as const }]) {
+      const g = buildGraph(flows, view);
+      const node = g.nodes.find(n => n.id === b)!;
+      expect(node).toMatchObject({ kind: 'remote', name: 'b' });
+      expect(historyTarget(node, view)).toBeNull();
+    }
   });
 
   it('draws no loop for traffic inside a node', () => {

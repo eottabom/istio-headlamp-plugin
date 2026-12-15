@@ -193,9 +193,17 @@ export function namespaceMeshState(
     return ambient ?? { mode: 'out-of-mesh', reason: 'no Istio namespace labels' };
   }
 
+  // istio-injection=enabled takes precedence over istio.io/rev: the revision
+  // webhooks require it absent, so the default revision serves the namespace,
+  // as during a canary upgrade before the label is swapped.
+  const byInjection = injection === 'enabled';
+  const revision = byInjection && rev ? 'default' : rev;
   const reason =
-    (injection === 'enabled'
-      ? `namespace labelled ${SIDECAR_INJECTION}=enabled`
+    (byInjection
+      ? `namespace labelled ${SIDECAR_INJECTION}=enabled` +
+        (rev && rev !== 'default'
+          ? `; ${REVISION}=${rev} is ignored while ${SIDECAR_INJECTION} is set`
+          : '')
       : `namespace labelled ${REVISION}=${rev}`) +
     (dataplane === 'ambient'
       ? `; ${DATAPLANE_MODE}=ambient is ignored while sidecar injection applies`
@@ -212,7 +220,7 @@ export function namespaceMeshState(
       return {
         mode: 'out-of-mesh',
         reason: `${reason}, but no sidecar injector webhook selects this namespace`,
-        revision: rev,
+        revision,
         injectorMissing: true,
       };
     case 'stopped':
@@ -225,7 +233,7 @@ export function namespaceMeshState(
       const beside = rejecting.length ? servedBeside(selecting) : undefined;
       return injectorDown(
         reason,
-        rev,
+        revision,
         dataplane,
         calling,
         rejecting.length
@@ -239,7 +247,7 @@ export function namespaceMeshState(
       return {
         mode: 'sidecar',
         reason: `${reason} (sidecar injector not verified)`,
-        revision: rev,
+        revision,
         injectorUnverified: true,
         ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
       };
@@ -258,7 +266,7 @@ export function namespaceMeshState(
         const shown = picked === 'all' ? [] : picked.selectors;
         return injectorDown(
           reason,
-          rev,
+          revision,
           dataplane,
           open,
           `new pods ${
@@ -278,7 +286,7 @@ export function namespaceMeshState(
         reason: unchecked
           ? `${reason} (whether a sidecar injector's istiod is available could not be checked)`
           : reason,
-        revision: rev,
+        revision,
         ...(unchecked ? { injectorUnchecked: true } : {}),
         ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
       };

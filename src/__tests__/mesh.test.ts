@@ -82,7 +82,21 @@ describe('namespaceMeshState', () => {
       labelled({ 'istio.io/rev': 'default', 'istio-injection': 'enabled' })
     );
     expect(state).toMatchObject({ mode: 'sidecar', revision: 'default' });
-    expect(state.reason).toContain('istio-injection=enabled');
+    expect(state.reason).toBe('namespace labelled istio-injection=enabled');
+  });
+
+  // During a canary upgrade, before the label is swapped, the default revision
+  // still serves the namespace: the revision webhooks need istio-injection absent.
+  it('reads the default revision, not istio.io/rev, while istio-injection=enabled', () => {
+    const state = namespaceMeshState(
+      labelled({ 'istio.io/rev': 'canary', 'istio-injection': 'enabled' })
+    );
+    expect(state).toEqual({
+      mode: 'sidecar',
+      reason:
+        'namespace labelled istio-injection=enabled; istio.io/rev=canary is ignored while istio-injection is set',
+      revision: 'default',
+    });
   });
 
   // Injection ignores the ambient label and istio-cni leaves pods with a
@@ -610,6 +624,19 @@ describe('namespaceMeshState with the injector webhooks', () => {
     expect(state.reason).toBe(
       'namespace labelled istio.io/rev=default, but no sidecar injector webhook selects this namespace'
     );
+  });
+
+  it('reports the default revision for both injection labels, whether or not an injector selects it', () => {
+    const canary = labelled({ 'istio.io/rev': 'canary', 'istio-injection': 'enabled' });
+    expect(namespaceMeshState(canary, withDefaultTag)).toMatchObject({
+      mode: 'sidecar',
+      revision: 'default',
+    });
+    expect(namespaceMeshState(canary, withoutDefaultTag)).toMatchObject({
+      mode: 'out-of-mesh',
+      revision: 'default',
+      injectorMissing: true,
+    });
   });
 
   // The Namespace page uses the flag to say "install the revision" rather than

@@ -184,7 +184,7 @@ function ProxyConfigOverrides() {
   return (
     <Box>
       <GenericList
-        id="istio-proxyconfigs"
+        id={ProxyConfig.listRoute}
         title="Overrides (ProxyConfig)"
         resourceClass={ProxyConfig}
         columns={[

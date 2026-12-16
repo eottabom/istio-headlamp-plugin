@@ -34,7 +34,7 @@ import { useSharedZtunnelPresence } from '../lib/sharedZtunnelPresence';
 import { useCoveredList } from '../lib/useReadScope';
 import { waypointBinding } from '../lib/waypointClass';
 import type { ZtunnelPresence } from '../lib/ztunnelPresence';
-import { detailRouteName, IstioObject } from '../resources/base';
+import { IstioObject } from '../resources/base';
 import { DestinationRule, ServiceEntry, VirtualService } from '../resources/networking';
 import { AuthorizationPolicy, PeerAuthentication } from '../resources/security';
 
@@ -48,9 +48,8 @@ import { AuthorizationPolicy, PeerAuthentication } from '../resources/security';
  */
 
 function istioRoute(resource: IstioObject) {
-  const cls = resource.constructor as any;
   return {
-    routeName: detailRouteName(cls.urlSegment),
+    routeName: resource.detailsRoute,
     params: { namespace: resource.metadata.namespace, name: resource.metadata.name },
     activeCluster: resource.cluster,
   };

@@ -7,9 +7,11 @@ import { EnumChip, MeshBadge } from '../components/common/Badges';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { isIncomplete } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
+import { ambientAvailability, enrolmentAdvice } from '../lib/enrolment';
 import { hostMatchesService } from '../lib/host';
 import { useSidecarInjectors } from '../lib/injection';
 import {
+  sidecarEnrolment,
   stoppedHow,
   stoppedIstiodGroups,
   stoppedIstiodsParts,
@@ -505,7 +507,7 @@ function MtlsValue({
 
 export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const name = resource.metadata.name;
-  const { ambientEnabled } = useMeshStatus(resource.cluster);
+  const meshStatus = useMeshStatus(resource.cluster);
   // This namespace's cluster only: the same namespace in another selected
   // cluster is another mesh, with its own policies.
   const cluster = resource.cluster ? { cluster: resource.cluster } : {};
@@ -525,6 +527,11 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const injectors = useSidecarInjectors(resource.cluster, { podReasons: true });
 
   const state = namespaceMeshState(resource, injectors);
+  // Only the labels the installed data planes honour, once both are read.
+  const advice = enrolmentAdvice(
+    ambientAvailability(meshStatus),
+    sidecarEnrolment(resource.metadata.labels, resource.cluster, injectors)
+  );
   // The stopped istiods by how they are down, and what that means, for the warning.
   const stoppedCount = state.injectorStopped?.length ?? 0;
   const down = stoppedHow(state.injectorStopped ?? [], state.injectorUnavailable);
@@ -611,11 +618,13 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
             )}
           </Alert>
         ) : (
-          <Alert severity="info" sx={{ mb: 2 }}>
-            This namespace is not enrolled in the mesh. Label it{' '}
-            <Mono>istio.io/dataplane-mode=ambient</Mono>
-            {ambientEnabled ? '' : ' or istio-injection=enabled'} to enrol it.
-          </Alert>
+          advice && (
+            <Alert severity="info" sx={{ mb: 2 }}>
+              {advice.map((part, i) =>
+                part.mono ? <Mono key={i}>{part.text}</Mono> : <span key={i}>{part.text}</span>
+              )}
+            </Alert>
+          )
         ))}
       <SpecTable
         items={[

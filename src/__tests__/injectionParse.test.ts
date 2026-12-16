@@ -15,6 +15,7 @@ import {
   rejectedPods,
   selectorMatches,
   selectorText,
+  sidecarEnrolment,
   stoppedGroupText,
   stoppedHow,
   stoppedIstiodGroups,
@@ -1223,5 +1224,181 @@ describe('the words for stopped istiods', () => {
     expect(stoppedIstiodsNoun('scaled-to-zero', 2)).toBe('istiods scaled to zero');
     expect(stoppedIstiodsNoun('unavailable', 1)).toBe('an istiod that is not available');
     expect(stoppedIstiodsNoun('mixed', 2)).toBe('istiods that are scaled to zero or not available');
+  });
+});
+
+// Advice for a namespace out of the mesh names a label only when an injector
+// with a serving istiod confirmed behind it would select the namespace for it.
+describe('sidecarEnrolment', () => {
+  // Revision webhooks with a running istiod behind each of `running`.
+  const revisionOnly = (running: string[], ...configs: any[]): InjectorState => ({
+    loading: false,
+    injectors: withBackends(
+      namespaceInjectors(configs.map(jsonData => ({ jsonData }))),
+      running.map(revision => istiodService(revision)),
+      running.map(revision => istiodDeployment(revision, 1)),
+      running.map(revision => istiodSlice(revision, [true]))
+    ),
+  });
+  // The default tag's webhooks name no Service; here an istiod is seen serving them.
+  const served = (state: InjectorState): InjectorState => ({
+    ...state,
+    injectors: state.injectors.map(injector => ({ ...injector, serving: 'served' })),
+  });
+
+  it('waits for the webhooks, and says when they could not be read', () => {
+    expect(sidecarEnrolment({}, undefined, undefined)).toEqual({ state: 'loading' });
+    expect(sidecarEnrolment({}, undefined, { loading: true, injectors: [] })).toEqual({
+      state: 'loading',
+    });
+    expect(sidecarEnrolment({}, undefined, unreadable)).toEqual({ state: 'unverified' });
+    expect(
+      sidecarEnrolment({}, 'a', { loading: false, injectors: [], unreadableClusters: ['a'] })
+    ).toEqual({ state: 'unverified' });
+  });
+
+  it('names istio-injection=enabled when the default revision serves it', () => {
+    expect(sidecarEnrolment({}, undefined, served(withDefaultTag))).toEqual({
+      state: 'known',
+      labels: ['istio-injection=enabled'],
+      removeInjection: false,
+    });
+    // Set over an opt-out, the same key.
+    expect(
+      sidecarEnrolment({ 'istio-injection': 'disabled' }, undefined, served(withDefaultTag))
+    ).toEqual({
+      state: 'known',
+      labels: ['istio-injection=enabled'],
+      removeInjection: false,
+    });
+  });
+
+  it('names the revision of a revision-only install, which ignores istio-injection', () => {
+    expect(
+      sidecarEnrolment({}, undefined, revisionOnly(['1-30'], revisionWebhooks('1-30')))
+    ).toEqual({
+      state: 'known',
+      labels: ['istio.io/rev=1-30'],
+      removeInjection: false,
+    });
+  });
+
+  it('prefers a revision tag over the revisions behind it', () => {
+    const tagged = revisionOnly(
+      ['1-30'],
+      revisionWebhooks('1-30'),
+      revisionWebhooks('1-30', { selects: 'prod', name: 'istio-revision-tag-prod' })
+    );
+    expect(sidecarEnrolment({}, undefined, tagged)).toMatchObject({
+      labels: ['istio.io/rev=prod'],
+    });
+  });
+
+  it('names istio.io/rev=default over the other revisions when it works', () => {
+    const tagged = revisionOnly(
+      ['1-29', '1-30'],
+      revisionWebhooks('1-29'),
+      revisionWebhooks('1-30'),
+      revisionWebhooks('1-30', { selects: 'default', name: 'istio-revision-tag-default' }),
+      revisionWebhooks('1-29', { selects: 'prod', name: 'istio-revision-tag-prod' })
+    );
+    expect(sidecarEnrolment({}, undefined, tagged)).toMatchObject({
+      labels: ['istio.io/rev=default'],
+    });
+  });
+
+  it('waits while the istiods behind the webhooks are read', () => {
+    const pending: InjectorState = {
+      loading: false,
+      injectors: withDefaultTag.injectors.map(injector => ({ ...injector, serving: 'pending' })),
+    };
+    expect(sidecarEnrolment({}, undefined, pending)).toEqual({ state: 'loading' });
+  });
+
+  // A fail-closed webhook whose Service is gone, or lacks its port, rejects the Pod.
+  it('offers no revision whose Service or port cannot be found', () => {
+    const noService = revisionOnly([], revisionWebhooks('1-30'));
+    expect(sidecarEnrolment({}, undefined, noService)).toEqual({ state: 'unverified' });
+    const noPort: InjectorState = {
+      loading: false,
+      injectors: withBackends(
+        namespaceInjectors([{ jsonData: revisionWebhooks('1-30') }]),
+        [
+          {
+            ...istiodService('1-30'),
+            jsonData: {
+              spec: {
+                selector: { app: 'istiod', 'istio.io/rev': '1-30' },
+                ports: ISTIOD_PORTS.filter(p => p.port !== 443),
+              },
+            },
+          },
+        ],
+        [istiodDeployment('1-30', 1)],
+        [istiodSlice('1-30', [true])]
+      ),
+    };
+    expect(noPort.injectors[0].serving).toBe('unknown');
+    expect(sidecarEnrolment({}, undefined, noPort)).toEqual({ state: 'unverified' });
+  });
+
+  it('offers no label another injector it calls might reject, unless that one fails open', () => {
+    const beside = (failurePolicy: string) =>
+      revisionOnly(
+        ['1-30'],
+        revisionWebhooks('1-30'),
+        revisionWebhooks('1-31', { selects: '1-30', failurePolicy })
+      );
+    expect(sidecarEnrolment({}, undefined, beside('Fail'))).toEqual({ state: 'unverified' });
+    expect(sidecarEnrolment({}, undefined, beside('Ignore'))).toMatchObject({
+      labels: ['istio.io/rev=1-30'],
+    });
+    // Failing open with no istiod seen serving, Pods start without a sidecar.
+    const unseen = revisionOnly([], revisionWebhooks('1-30', { failurePolicy: 'Ignore' }));
+    expect(sidecarEnrolment({}, undefined, unseen)).toEqual({ state: 'unverified' });
+  });
+
+  it('offers no label whose istiod could not be checked', () => {
+    const unreadableIstiod: InjectorState = {
+      loading: false,
+      injectors: withDefaultTag.injectors.map(injector => ({ ...injector, serving: 'unreadable' })),
+    };
+    expect(sidecarEnrolment({}, undefined, unreadableIstiod)).toEqual({ state: 'unverified' });
+  });
+
+  it('never names a revision whose istiod is stopped', () => {
+    expect(sidecarEnrolment({}, undefined, withStoppedRevision)).toMatchObject({
+      labels: ['istio.io/rev=1-30'],
+    });
+  });
+
+  // Setting istio-injection=enabled would move it to the default revision instead.
+  it('asks only to remove istio-injection from a namespace already labelled istio.io/rev', () => {
+    expect(
+      sidecarEnrolment(
+        { 'istio-injection': 'disabled', 'istio.io/rev': 'default' },
+        undefined,
+        served(withDefaultTag)
+      )
+    ).toEqual({ state: 'known', labels: [], removeInjection: true });
+  });
+
+  it('says istio-injection has to go before a revision label works', () => {
+    expect(
+      sidecarEnrolment(
+        { 'istio-injection': 'disabled' },
+        undefined,
+        revisionOnly(['1-30'], revisionWebhooks('1-30'))
+      )
+    ).toEqual({ state: 'known', labels: ['istio.io/rev=1-30'], removeInjection: true });
+  });
+
+  it('names nothing when no injector would select the namespace', () => {
+    expect(sidecarEnrolment({}, undefined, withoutDefaultTag)).toEqual({
+      state: 'known',
+      labels: [],
+      removeInjection: false,
+    });
+    expect(sidecarEnrolment({}, 'b', served(withDefaultTag))).toMatchObject({ labels: [] });
   });
 });

@@ -9,6 +9,7 @@
  */
 
 import { isRunningIstiod, istiodAnswers, istiodUnavailable } from './controlPlaneParse';
+import { REVISION, SIDECAR_INJECTION } from './labels';
 import { podFinished } from './podPhase';
 
 export interface LabelSelectorRequirement {
@@ -979,4 +980,110 @@ export function injectionCheck(
   const failed =
     state.unreadable || (cluster !== undefined && state.unreadableClusters?.includes(cluster));
   return failed ? 'unverified' : 'not-selected';
+}
+
+/**
+ * Which label would get a namespace injected, for advice on one that is not
+ * in the mesh: `loading` until the webhooks and the istiods behind them are
+ * read, `unverified` when they could not be.
+ */
+export type SidecarEnrolment =
+  | { state: 'loading' }
+  | { state: 'unverified' }
+  | {
+      state: 'known';
+      /** Labels to set; none with `removeInjection` alone. */
+      labels: string[];
+      /** `istio-injection` has to go first: the revision webhooks require it absent. */
+      removeInjection: boolean;
+    };
+
+const REVISION_TAG_CONFIGURATION = 'istio-revision-tag-';
+
+/**
+ * The labels that, set over the namespace's own, an injector selects with a
+ * serving istiod confirmed behind it, while every other injector selecting
+ * them is served too or fails open: never one whose istiod is stopped or
+ * cannot be told, which may reject or skip the Pods it is called for.
+ *
+ * A namespace already labelled `istio.io/rev` but kept out by another
+ * `istio-injection` value only has to lose that. Otherwise
+ * `istio-injection=enabled` comes first, then the `istio.io/rev` values the
+ * webhooks select: `default` alone if it works, else the revision tags
+ * (configurations `istio-revision-tag-*`), else every revision.
+ */
+export function sidecarEnrolment(
+  labels: Record<string, string> | null | undefined,
+  cluster: string | undefined,
+  state: InjectorState | null | undefined
+): SidecarEnrolment {
+  if (!state || state.loading) return { state: 'loading' };
+  if (state.unreadable || (cluster !== undefined && state.unreadableClusters?.includes(cluster))) {
+    return { state: 'unverified' };
+  }
+  const mine = state.injectors.filter(injector => injector.cluster === cluster);
+  if (mine.some(injector => injector.serving === 'pending')) return { state: 'loading' };
+
+  // A label is offered only when an istiod is seen serving it and no other
+  // injector it calls could reject the Pod: one whose Service, Deployment or
+  // port is missing (`unknown`) may fail closed. Selected but not confirmed,
+  // with nothing else to offer, is said instead.
+  let unconfirmed = false;
+  const works = (next: Record<string, string>) => {
+    if (injectionCheck(next, cluster, state) !== 'selected') return false;
+    const selecting = selectingInjectors(next, cluster, state);
+    const confirmed =
+      selecting.some(injector => injector.serving === 'served') &&
+      selecting.every(
+        injector => injector.serving === 'served' || injector.failurePolicy === 'Ignore'
+      );
+    if (confirmed) return true;
+    unconfirmed = true;
+    return false;
+  };
+  const own = labels ?? {};
+  const withoutInjection = { ...own };
+  delete withoutInjection[SIDECAR_INJECTION];
+  const known = (labels: string[], removeInjection = false): SidecarEnrolment => ({
+    state: 'known',
+    labels,
+    removeInjection,
+  });
+
+  if (own[REVISION] !== undefined && own[SIDECAR_INJECTION] !== undefined) {
+    if (works(withoutInjection)) return known([], true);
+  }
+  if (works({ ...own, [SIDECAR_INJECTION]: 'enabled' })) {
+    return known([`${SIDECAR_INJECTION}=enabled`]);
+  }
+
+  // The istio.io/rev values a webhook selects, by label or by `In`.
+  const named = (injector: NamespaceInjector) => {
+    const selector = injector.namespaceSelector;
+    const byLabel = selector?.matchLabels?.[REVISION];
+    return [
+      ...(byLabel !== undefined ? [byLabel] : []),
+      ...(selector?.matchExpressions ?? [])
+        .filter(({ key, operator }) => key === REVISION && operator === 'In')
+        .flatMap(({ values }) => values ?? []),
+    ];
+  };
+  const tags = new Set(
+    mine
+      .filter(injector => injector.configuration.startsWith(REVISION_TAG_CONFIGURATION))
+      .flatMap(named)
+  );
+  const revisions = [...new Set(mine.flatMap(named))]
+    .filter(revision => works({ ...withoutInjection, [REVISION]: revision }))
+    .sort();
+  const chosen = revisions.includes('default')
+    ? ['default']
+    : revisions.some(revision => tags.has(revision))
+    ? revisions.filter(revision => tags.has(revision))
+    : revisions;
+  if (chosen.length === 0 && unconfirmed) return { state: 'unverified' };
+  return known(
+    chosen.map(revision => `${REVISION}=${revision}`),
+    chosen.length > 0 && own[SIDECAR_INJECTION] !== undefined
+  );
 }

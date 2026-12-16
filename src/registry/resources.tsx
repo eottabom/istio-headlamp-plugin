@@ -61,13 +61,15 @@ export type IstioGroup = 'Networking' | 'Security' | 'Telemetry' | 'Extensions';
 export interface IstioResourceDef<T extends IstioObject = any> {
   /** Full name for page titles. Defaults to pluralLabel. */
   title?: string;
-  /** Sidebar/route identifier, also the URL segment. */
-  id: string;
   label: string;
   pluralLabel: string;
   group: IstioGroup;
   icon: string;
-  cls: any;
+  /**
+   * The resource's class. Its pages are registered under the URL segment and
+   * route names it gives, the ones its links resolve.
+   */
+  cls: Pick<typeof IstioObject, 'urlSegment' | 'listRoute' | 'detailsRoute'>;
   /** One line explaining what the resource does, shown on the list page. */
   description: string;
   /** Columns added between namespace and age on the list page. */
@@ -99,7 +101,6 @@ const col = (
 export const ISTIO_RESOURCES: IstioResourceDef[] = [
   /* ----------------------------------- Networking ----------------------------------- */
   {
-    id: 'virtualservices',
     label: 'VirtualService',
     pluralLabel: 'Virtual Services',
     group: 'Networking',
@@ -135,7 +136,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     hideAppliesTo: true,
   },
   {
-    id: 'destinationrules',
     label: 'DestinationRule',
     pluralLabel: 'Destination Rules',
     group: 'Networking',
@@ -172,7 +172,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     hideAppliesTo: true,
   },
   {
-    id: 'serviceentries',
     label: 'ServiceEntry',
     pluralLabel: 'Service Entries',
     group: 'Networking',
@@ -221,7 +220,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     hideAppliesTo: true,
   },
   {
-    id: 'gateways',
     label: 'Gateway',
     pluralLabel: 'Gateways (Istio)',
     title: 'Gateways (Istio API)',
@@ -259,7 +257,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     hideAppliesTo: true,
   },
   {
-    id: 'sidecars',
     label: 'Sidecar',
     pluralLabel: 'Sidecars',
     group: 'Networking',
@@ -274,7 +271,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     sections: sidecarSections,
   },
   {
-    id: 'workloadentries',
     label: 'WorkloadEntry',
     pluralLabel: 'Workload Entries',
     group: 'Networking',
@@ -289,7 +285,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     ],
   },
   {
-    id: 'workloadgroups',
     label: 'WorkloadGroup',
     pluralLabel: 'Workload Groups',
     group: 'Networking',
@@ -299,7 +294,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
       'Template for auto-registering VM workloads, the WorkloadEntry equivalent of a Deployment.',
   },
   {
-    id: 'proxyconfigs',
     label: 'ProxyConfig',
     pluralLabel: 'Proxy Configs',
     group: 'Networking',
@@ -313,7 +307,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     listComponent: () => <ProxyConfigsPage />,
   },
   {
-    id: 'envoyfilters',
     label: 'EnvoyFilter',
     pluralLabel: 'Envoy Filters',
     group: 'Networking',
@@ -329,7 +322,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
 
   /* ------------------------------------ Security ------------------------------------ */
   {
-    id: 'authorizationpolicies',
     label: 'AuthorizationPolicy',
     pluralLabel: 'Authz Policies',
     title: 'Authorization Policies',
@@ -382,7 +374,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     sections: authorizationPolicySections,
   },
   {
-    id: 'peerauthentications',
     label: 'PeerAuthentication',
     pluralLabel: 'Peer Authn',
     title: 'Peer Authentications',
@@ -411,7 +402,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     appliesToNote: peerAuthenticationAppliesToNote,
   },
   {
-    id: 'requestauthentications',
     label: 'RequestAuthentication',
     pluralLabel: 'Request Authn',
     title: 'Request Authentications',
@@ -434,7 +424,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
 
   /* ----------------------------------- Telemetry ----------------------------------- */
   {
-    id: 'telemetries',
     label: 'Telemetry',
     pluralLabel: 'Telemetry',
     group: 'Telemetry',
@@ -463,7 +452,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
 
   /* ---------------------------------- Extensions ---------------------------------- */
   {
-    id: 'wasmplugins',
     label: 'WasmPlugin',
     pluralLabel: 'Wasm Plugins',
     group: 'Extensions',
@@ -484,7 +472,6 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     sections: wasmPluginSections,
   },
   {
-    id: 'trafficextensions',
     label: 'TrafficExtension',
     pluralLabel: 'Traffic Extensions',
     group: 'Extensions',

@@ -18,7 +18,7 @@ import {
 } from '../integration/detailsSections';
 import { meshColumnsProcessor } from '../integration/tableColumns';
 import { PLUGIN_NAME } from '../lib/settings';
-import { detailRouteName, listRouteName, ROUTE_PREFIX } from '../resources/base';
+import { ROUTE_PREFIX } from '../resources/base';
 import { TrafficMapPage } from '../traffic/TrafficMapPage';
 import { ISTIO_GROUPS, ISTIO_RESOURCES, IstioResourceDef } from './resources';
 
@@ -126,19 +126,21 @@ export function registerIstioPlugin() {
 }
 
 function registerResource(def: IstioResourceDef, parent: string) {
-  const listRoute = listRouteName(def.id);
-  const detailRoute = detailRouteName(def.id);
+  // Registered under the names this kind's links resolve, read from its class.
+  const segment = def.cls.urlSegment;
+  const listRoute = def.cls.listRoute;
+  const detailRoute = def.cls.detailsRoute;
 
   registerSidebarEntry({
     name: listRoute,
     label: def.pluralLabel,
     icon: def.icon,
-    url: `${ROUTE_PREFIX}/${def.id}`,
+    url: `${ROUTE_PREFIX}/${segment}`,
     parent,
   });
 
   registerRoute({
-    path: `${ROUTE_PREFIX}/${def.id}`,
+    path: `${ROUTE_PREFIX}/${segment}`,
     exact: true,
     name: listRoute,
     sidebar: { item: listRoute, sidebar: 'IN-CLUSTER' },
@@ -147,7 +149,7 @@ function registerResource(def: IstioResourceDef, parent: string) {
         def.listComponent()
       ) : (
         <GenericList
-          id={`istio-${def.id}`}
+          id={listRoute}
           title={def.title ?? def.pluralLabel}
           resourceClass={def.cls}
           columns={def.columns}
@@ -157,7 +159,7 @@ function registerResource(def: IstioResourceDef, parent: string) {
   });
 
   registerRoute({
-    path: `${ROUTE_PREFIX}/${def.id}/:namespace/:name`,
+    path: `${ROUTE_PREFIX}/${segment}/:namespace/:name`,
     exact: true,
     name: detailRoute,
     sidebar: { item: listRoute, sidebar: 'IN-CLUSTER' },

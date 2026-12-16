@@ -70,12 +70,16 @@ export class IstioObject<S extends Record<string, any> = Record<string, any>> ex
     return this.jsonData.status ?? {};
   }
 
+  /**
+   * Route names, which Headlamp's links to this kind resolve. It also takes a
+   * path, but only through a deprecated fallback that warns on every link.
+   */
   static get detailsRoute() {
-    return `${ROUTE_PREFIX}/${this.urlSegment}/:namespace/:name`;
+    return detailRouteName(this.urlSegment);
   }
 
   static get listRoute() {
-    return `${ROUTE_PREFIX}/${this.urlSegment}`;
+    return listRouteName(this.urlSegment);
   }
 
   /** Normalised list of Gateway-API style target references. */

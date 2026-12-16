@@ -100,11 +100,14 @@ function Or() {
  */
 function Block({
   block,
+  path,
   fields,
   filter,
   any,
 }: {
   block: Record<string, unknown> | undefined;
+  /** `source` or `operation`, for `InlineSpec`. */
+  path: readonly string[];
   fields: RuleField[];
   filter?: string;
   any: string;
@@ -125,7 +128,7 @@ function Block({
           />
         ) : null;
       })}
-      {Object.keys(unknown).length > 0 && <InlineSpec value={unknown} />}
+      {Object.keys(unknown).length > 0 && <InlineSpec value={unknown} path={path} />}
     </>
   );
 }
@@ -138,7 +141,13 @@ export function RuleSourceCell({ rule, filter }: { rule: AuthorizationRule; filt
       {rule.from.map((from, i) => (
         <Box key={i}>
           {i > 0 && <Or />}
-          <Block block={from?.source} fields={SOURCE_FIELDS} filter={filter} any="any source" />
+          <Block
+            block={from?.source}
+            path={['source']}
+            fields={SOURCE_FIELDS}
+            filter={filter}
+            any="any source"
+          />
           {hasTrustDomains(from?.source) && (
             <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
               {TRUST_DOMAIN_NOTE}
@@ -160,6 +169,7 @@ export function RuleOperationCell({ rule, filter }: { rule: AuthorizationRule; f
           {i > 0 && <Or />}
           <Block
             block={to?.operation}
+            path={['operation']}
             fields={OPERATION_FIELDS}
             filter={filter}
             any="any operation"

@@ -97,7 +97,7 @@ export function FullSpec({ value, storageKey }: { value: unknown; storageKey?: s
           {text}
         </Box>
       ) : (
-        <SpecTree value={value} />
+        <SpecTree value={value} path={[]} />
       )}
     </Box>
   );

@@ -9,6 +9,7 @@ import { HttpMatchRequest, HTTPRoute, HTTPRouteDestination, L4Route } from '../.
 import { HostLink, HostList } from '../common/HostLink';
 import { InlineSpec } from '../common/InlineSpec';
 import { ChipList, Row } from '../common/SpecSection';
+import { itemPath } from '../common/SpecTree';
 import { Mono, SpecTable } from './Table';
 
 export function virtualServiceHeaderInfo(vs: VirtualService): Row[] {
@@ -120,7 +121,7 @@ function L4Section({
             render: r =>
               r.match?.length ? (
                 <Box sx={{ maxWidth: 420 }}>
-                  <InlineSpec value={r.match} />
+                  <InlineSpec value={r.match} path={['match']} />
                 </Box>
               ) : (
                 <Typography variant="body2" color="text.disabled">
@@ -169,7 +170,7 @@ function MatchSummary({ match, context }: { match?: HttpMatchRequest[]; context:
             ))}
             {Object.keys(unhandled).length > 0 && (
               <Box sx={{ maxWidth: 420 }}>
-                <InlineSpec value={unhandled} />
+                <InlineSpec value={unhandled} path={itemPath(['match'])} />
               </Box>
             )}
             {conditions.length === 0 && Object.keys(unhandled).length === 0 && (

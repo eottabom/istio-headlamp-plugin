@@ -112,7 +112,7 @@ export function sidecarSections(sc: Sidecar): ReactNode[] {
     ) : null,
     sc.spec.ingress?.length ? (
       <SectionBox key="ingress" title={`Ingress (${sc.spec.ingress.length})`}>
-        <SpecTree value={sc.spec.ingress} collapseDepth={2} />
+        <SpecTree value={sc.spec.ingress} path={['ingress']} collapseDepth={2} />
       </SectionBox>
     ) : null,
   ];
@@ -160,14 +160,17 @@ export function telemetrySections(t: Telemetry): ReactNode[] {
               label: 'Disabled',
               render: x => <Mono>{x.disableSpanReporting ? 'yes' : undefined}</Mono>,
             },
-            { label: 'Custom tags', render: x => <InlineSpec value={x.customTags} /> },
+            {
+              label: 'Custom tags',
+              render: x => <InlineSpec value={x.customTags} path={['customTags']} />,
+            },
           ]}
         />
       </SectionBox>
     ) : null,
     t.spec.metrics?.length ? (
       <SectionBox key="metrics" title="Metrics">
-        <SpecTree value={t.spec.metrics} collapseDepth={2} />
+        <SpecTree value={t.spec.metrics} path={['metrics']} collapseDepth={2} />
       </SectionBox>
     ) : null,
     t.spec.accessLogging?.length ? (
@@ -212,12 +215,12 @@ export function wasmPluginSections(w: WasmPlugin): ReactNode[] {
   return [
     w.spec.pluginConfig ? (
       <SectionBox key="config" title="Plugin config">
-        <SpecTree value={w.spec.pluginConfig} collapseDepth={3} />
+        <SpecTree value={w.spec.pluginConfig} path={['pluginConfig']} collapseDepth={3} />
       </SectionBox>
     ) : null,
     w.spec.match?.length ? (
       <SectionBox key="match" title="Match">
-        <SpecTree value={w.spec.match} collapseDepth={2} />
+        <SpecTree value={w.spec.match} path={['match']} collapseDepth={2} />
       </SectionBox>
     ) : null,
   ];

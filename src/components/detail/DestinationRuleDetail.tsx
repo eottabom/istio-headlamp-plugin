@@ -55,7 +55,7 @@ export function destinationRuleSections(dr: DestinationRule): ReactNode[] {
               render: s =>
                 s.trafficPolicy ? (
                   <Box sx={{ maxWidth: 520 }}>
-                    <InlineSpec value={s.trafficPolicy} />
+                    <InlineSpec value={s.trafficPolicy} path={['trafficPolicy']} />
                   </Box>
                 ) : (
                   <Typography variant="body2" color="text.disabled">
@@ -99,7 +99,7 @@ export function destinationRuleSections(dr: DestinationRule): ReactNode[] {
                 const has = Object.values(rest).some(Boolean);
                 return has ? (
                   <Box sx={{ maxWidth: 480 }}>
-                    <InlineSpec value={rest} />
+                    <InlineSpec value={rest} path={['trafficPolicy']} />
                   </Box>
                 ) : (
                   <Typography variant="body2" color="text.disabled">
@@ -141,11 +141,11 @@ function TrafficPolicySection({ title, policy }: { title: string; policy: Traffi
     <SectionBox title={title}>
       <Box sx={{ display: 'grid', gap: 3, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' } }}>
         <Sub title="Load balancing">
-          {lb ? <SpecTree value={lb} collapseDepth={2} /> : <None />}
+          {lb ? <SpecTree value={lb} path={['loadBalancer']} collapseDepth={2} /> : <None />}
         </Sub>
         <Sub title="Upstream TLS">
           {tls ? (
-            <SpecTree value={tls} collapseDepth={2} />
+            <SpecTree value={tls} path={['tls']} collapseDepth={2} />
           ) : (
             <Typography variant="body2" color="text.secondary">
               Not set — the mesh default applies (ISTIO_MUTUAL for in-mesh destinations).
@@ -153,11 +153,15 @@ function TrafficPolicySection({ title, policy }: { title: string; policy: Traffi
           )}
         </Sub>
         <Sub title="Connection pool">
-          {tcp || http ? <SpecTree value={{ tcp, http }} collapseDepth={2} /> : <None />}
+          {tcp || http ? (
+            <SpecTree value={{ tcp, http }} path={['connectionPool']} collapseDepth={2} />
+          ) : (
+            <None />
+          )}
         </Sub>
         <Sub title="Outlier detection">
           {od ? (
-            <SpecTree value={od} collapseDepth={2} />
+            <SpecTree value={od} path={['outlierDetection']} collapseDepth={2} />
           ) : (
             <Typography variant="body2" color="text.secondary">
               Not set — unhealthy endpoints are not ejected.

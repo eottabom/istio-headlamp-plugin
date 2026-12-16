@@ -11,6 +11,11 @@ import { ReactNode, useState } from 'react';
 
 export interface SpecTreeProps {
   value: unknown;
+  /**
+   * Where `value` sits in the resource (`[]` for the whole spec), as
+   * `keysAreData` reads it: some keys are data or schema by where they are.
+   */
+  path: readonly string[];
   /** Depth at which nested nodes start collapsed. */
   collapseDepth?: number;
   /** Internal: current nesting depth. */
@@ -19,7 +24,7 @@ export interface SpecTreeProps {
 
 const MAX_DEPTH = 12;
 
-export function SpecTree({ value, collapseDepth = 3, depth = 0 }: SpecTreeProps) {
+export function SpecTree({ value, path, collapseDepth = 3, depth = 0 }: SpecTreeProps) {
   if (depth > MAX_DEPTH) {
     return <Mono>…</Mono>;
   }
@@ -27,12 +32,13 @@ export function SpecTree({ value, collapseDepth = 3, depth = 0 }: SpecTreeProps)
     return <Muted>—</Muted>;
   }
   if (Array.isArray(value)) {
-    return <ArrayNode items={value} collapseDepth={collapseDepth} depth={depth} />;
+    return <ArrayNode items={value} path={path} collapseDepth={collapseDepth} depth={depth} />;
   }
   if (typeof value === 'object') {
     return (
       <ObjectNode
         obj={value as Record<string, unknown>}
+        path={path}
         collapseDepth={collapseDepth}
         depth={depth}
       />
@@ -147,8 +153,13 @@ function MapChips({ map }: { map: Record<string, unknown> }) {
  * value. A chain of single-key objects collapses into one heading, so the
  * shape stays visible without the reader walking down a staircase.
  */
-function flattenChain(key: string, value: unknown): { label: string; value: unknown } {
-  let label = humanizeKey(key);
+function flattenChain(
+  heading: string,
+  path: readonly string[],
+  value: unknown
+): { label: string; path: readonly string[]; value: unknown } {
+  let label = heading;
+  let at = path;
   let current = value;
   while (
     current !== null &&
@@ -158,11 +169,13 @@ function flattenChain(key: string, value: unknown): { label: string; value: unkn
   ) {
     const [childKey, childValue] = Object.entries(current as Record<string, unknown>)[0];
     if (childValue === null || typeof childValue !== 'object' || Array.isArray(childValue)) break;
-    if (FREE_FORM_MAPS.has(childKey) && isFlatMap(childValue)) break;
-    label = `${label} › ${humanizeKey(childKey)}`;
+    const data = keysAreData(at, current);
+    if (!data && FREE_FORM_MAPS.has(childKey) && isFlatMap(childValue)) break;
+    label = `${label} › ${keyLabel(childKey, data)}`;
+    at = keyPath(at, childKey, data);
     current = childValue;
   }
-  return { label, value: current };
+  return { label, path: at, value: current };
 }
 
 /**
@@ -191,7 +204,7 @@ const SUMMARY_KEYS = [
   'service',
 ];
 
-function summarise(item: unknown, index: number): string {
+function summarise(item: unknown, index: number, path: readonly string[]): string {
   const fallback = `[${index}]`;
   if (item === null || typeof item !== 'object' || Array.isArray(item)) return fallback;
 
@@ -213,7 +226,7 @@ function summarise(item: unknown, index: number): string {
   // Nothing identifying: name the entry after what it configures, which at
   // least distinguishes a header match from a path match.
   const firstKey = Object.keys(obj)[0];
-  return firstKey ? `[${index}] ${humanizeKey(firstKey)}` : fallback;
+  return firstKey ? `[${index}] ${keyLabel(firstKey, keysAreData(path, obj))}` : fallback;
 }
 
 /** An object whose values are all scalars, so it fits one table row. */
@@ -233,8 +246,15 @@ const TABLE_MAX_COLUMNS = 6;
  * stack of collapsed nodes made the reader open each one to compare fields
  * that line up perfectly in columns.
  */
-function ObjectTable({ items }: { items: Record<string, unknown>[] }) {
+function ObjectTable({
+  items,
+  path,
+}: {
+  items: Record<string, unknown>[];
+  path: readonly string[];
+}) {
   const columns = [...new Set(items.flatMap(item => Object.keys(item)))];
+  const data = keysAreData(path);
   return (
     <Box sx={{ overflowX: 'auto' }}>
       <Box component="table" sx={{ borderCollapse: 'collapse', width: '100%' }}>
@@ -254,7 +274,7 @@ function ObjectTable({ items }: { items: Record<string, unknown>[] }) {
                 }}
               >
                 <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
-                  {humanizeKey(column)}
+                  {keyLabel(column, data)}
                 </Typography>
               </Box>
             ))}
@@ -282,13 +302,16 @@ function ObjectTable({ items }: { items: Record<string, unknown>[] }) {
 
 function ArrayNode({
   items,
+  path,
   collapseDepth,
   depth,
 }: {
   items: unknown[];
+  path: readonly string[];
   collapseDepth: number;
   depth: number;
 }) {
+  const at = itemPath(path);
   if (items.length === 0) {
     return <Muted>(empty list)</Muted>;
   }
@@ -299,12 +322,12 @@ function ArrayNode({
   // One entry needs no numbering: the parent heading already names it, and
   // "Match > Item 1 > ..." is a click and a level for nothing.
   if (items.length === 1) {
-    return <SpecTree value={items[0]} collapseDepth={collapseDepth} depth={depth} />;
+    return <SpecTree value={items[0]} path={at} collapseDepth={collapseDepth} depth={depth} />;
   }
   if (items.every(isRowLike)) {
     const columns = new Set(items.flatMap(item => Object.keys(item)));
     if (columns.size <= TABLE_MAX_COLUMNS) {
-      return <ObjectTable items={items as Record<string, unknown>[]} />;
+      return <ObjectTable items={items as Record<string, unknown>[]} path={at} />;
     }
   }
   return (
@@ -312,10 +335,10 @@ function ArrayNode({
       {items.map((item, i) => (
         <Nested
           key={i}
-          label={summarise(item, i)}
+          label={summarise(item, i, at)}
           startOpen={depth < collapseDepth && items.length <= 8}
         >
-          <SpecTree value={item} collapseDepth={collapseDepth} depth={depth + 1} />
+          <SpecTree value={item} path={at} collapseDepth={collapseDepth} depth={depth + 1} />
         </Nested>
       ))}
     </Box>
@@ -324,13 +347,16 @@ function ArrayNode({
 
 function ObjectNode({
   obj,
+  path,
   collapseDepth,
   depth,
 }: {
   obj: Record<string, unknown>;
+  path: readonly string[];
   collapseDepth: number;
   depth: number;
 }) {
+  const data = keysAreData(path, obj);
   const entries = Object.entries(obj).filter(([, v]) => v !== undefined);
   if (entries.length === 0) {
     return <Muted>(empty)</Muted>;
@@ -346,11 +372,12 @@ function ObjectNode({
     >
       {entries.map(([key, val]) => {
         // Label maps and environment variables read as chips on one row.
-        if (FREE_FORM_MAPS.has(key) && isFlatMap(val)) {
+        const label = keyLabel(key, data);
+        if (!data && FREE_FORM_MAPS.has(key) && isFlatMap(val)) {
           return (
             <Box key={key} sx={{ display: 'contents' }}>
               <Typography variant="body2" color="text.secondary" sx={{ pt: 0.25 }}>
-                {humanizeKey(key)}
+                {label}
               </Typography>
               <Box sx={{ minWidth: 0 }}>
                 <MapChips map={val} />
@@ -369,7 +396,7 @@ function ObjectNode({
           return (
             <Box key={key} sx={{ display: 'contents' }}>
               <Typography variant="body2" color="text.secondary" sx={{ pt: 0.25 }}>
-                {humanizeKey(key)}
+                {label}
               </Typography>
               <Box sx={{ minWidth: 0 }}>
                 <ScalarList items={val} />
@@ -380,11 +407,16 @@ function ObjectNode({
 
         const isComplex = val !== null && typeof val === 'object';
         if (isComplex) {
-          const chain = flattenChain(key, val);
+          const chain = flattenChain(label, keyPath(path, key, data), val);
           return (
             <Box key={key} sx={{ gridColumn: '1 / -1' }}>
               <Nested label={chain.label} startOpen={depth < collapseDepth}>
-                <SpecTree value={chain.value} collapseDepth={collapseDepth} depth={depth + 1} />
+                <SpecTree
+                  value={chain.value}
+                  path={chain.path}
+                  collapseDepth={collapseDepth}
+                  depth={depth + 1}
+                />
               </Nested>
             </Box>
           );
@@ -392,7 +424,7 @@ function ObjectNode({
         return (
           <Box key={key} sx={{ display: 'contents' }}>
             <Typography variant="body2" color="text.secondary" sx={{ pt: 0.25 }}>
-              {humanizeKey(key)}
+              {label}
             </Typography>
             <Box sx={{ minWidth: 0 }}>
               <Scalar value={val} />
@@ -426,7 +458,19 @@ function Nested({
         role="button"
         tabIndex={0}
         aria-expanded={open}
-        onClick={() => setOpen(o => !o)}
+        onClick={e => {
+          // Selecting the heading, a header name say, to copy it is not a click.
+          const selection = window.getSelection();
+          if (
+            selection &&
+            !selection.isCollapsed &&
+            selection.anchorNode &&
+            e.currentTarget.contains(selection.anchorNode)
+          ) {
+            return;
+          }
+          setOpen(o => !o);
+        }}
         onKeyDown={e => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -461,7 +505,7 @@ function Nested({
         >
           {open ? '−' : '+'}
         </Box>
-        <Typography variant="body2" sx={{ fontWeight: 600 }}>
+        <Typography variant="body2" sx={{ fontWeight: 600, userSelect: 'text' }}>
           {label}
         </Typography>
       </Box>
@@ -527,4 +571,66 @@ function isDataKey(key: string): boolean {
     key.includes('[') || // request.headers[x-admin]
     /^[A-Z0-9-]+$/.test(key) // ALL-CAPS header names
   );
+}
+
+/** In a path, an entry of a list, whatever its index. */
+const ITEM = '[]';
+/** In a path, a key that is data: a header, label or tag name. */
+const DATA = '*';
+
+/**
+ * Maps whose keys are data whatever they hold: label, annotation, variable,
+ * header, query parameter and tag names, port names (`ports` on an endpoint,
+ * WorkloadEntry or WorkloadGroup) and localities (`distribute[].to`). Where
+ * `ports` or `to` is a list, its entries are schema objects.
+ */
+const DATA_MAPS = new Set([
+  ...FREE_FORM_MAPS,
+  'sourceLabels',
+  'queryParams',
+  'withoutHeaders',
+  'tagOverrides',
+  'ports',
+  'to',
+]);
+
+/**
+ * Whether the keys of `value`, found at `path`, are data rather than schema
+ * fields. `path` holds the schema keys from the resource down, `ITEM` for an
+ * entry of a list and `DATA` for a data key, below which keys are schema
+ * fields again (`customTags.my-tag.environment.defaultValue`).
+ *
+ * Some keys depend on where they are. `headers` names headers in an HTTP
+ * match, but on a route it holds `request` and `response`, whose `set` and
+ * `add` name headers. `selector` on a Gateway is a label map, elsewhere a
+ * workload selector with `matchLabels`. A WasmPlugin's `pluginConfig` is the
+ * plugin's own, so every key below it is data.
+ */
+export function keysAreData(path: readonly string[], value?: unknown): boolean {
+  if (path[0] === 'pluginConfig') return true;
+  // A list entry (ITEM) or the value of a data key (DATA) is a schema object.
+  const last = path[path.length - 1];
+  if (DATA_MAPS.has(last)) return true;
+  const keys = path.filter(key => key !== ITEM);
+  const parent = keys[keys.length - 2];
+  if (last === 'headers') return parent === 'match';
+  if (last === 'set' || last === 'add') {
+    return (parent === 'request' || parent === 'response') && keys[keys.length - 3] === 'headers';
+  }
+  if (last === 'selector') return isFlatMap(value);
+  return false;
+}
+
+/** The path of the entries of the list at `path`. */
+export function itemPath(path: readonly string[]): readonly string[] {
+  return [...path, ITEM];
+}
+
+/** The path of the value under `key`, a data key when `data`. */
+export function keyPath(path: readonly string[], key: string, data: boolean): readonly string[] {
+  return [...path, data ? DATA : key];
+}
+
+function keyLabel(key: string, data: boolean): string {
+  return data ? key : humanizeKey(key);
 }

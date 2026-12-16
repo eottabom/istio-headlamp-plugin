@@ -132,7 +132,9 @@ function MeshDefaultSection({
     { name: 'Proxy metadata', value: metadataChips(defaultConfig.proxyMetadata) },
     {
       name: 'Image',
-      value: defaultConfig.image ? <InlineSpec value={defaultConfig.image} /> : undefined,
+      value: defaultConfig.image ? (
+        <InlineSpec value={defaultConfig.image} path={['image']} />
+      ) : undefined,
     },
   ];
 
@@ -162,7 +164,7 @@ function MeshDefaultSection({
           <Typography variant="subtitle2" sx={{ mb: 1 }}>
             Other settings
           </Typography>
-          <SpecTree value={remaining} collapseDepth={1} />
+          <SpecTree value={remaining} path={[]} collapseDepth={1} />
         </Box>
       )}
     </SpecSection>

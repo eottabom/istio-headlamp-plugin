@@ -28,16 +28,16 @@ type TreeStory = StoryObj<typeof SpecTree>;
 type InlineStory = StoryObj<typeof InlineSpec>;
 
 export const TreeTrafficPolicy: TreeStory = {
-  args: { value: trafficPolicy },
+  args: { value: trafficPolicy, path: ['trafficPolicy'] },
 };
 
 export const TreeServiceEntry: TreeStory = {
-  args: { value: serviceEntrySpec },
+  args: { value: serviceEntrySpec, path: [] },
 };
 
 /** Long scalar lists fold behind "+N more" rather than filling the page. */
 export const TreeLongList: TreeStory = {
-  args: { value: { paths: Array.from({ length: 50 }, (_, i) => `/service-${i}/*`) } },
+  args: { value: { paths: Array.from({ length: 50 }, (_, i) => `/service-${i}/*`) }, path: [] },
 };
 
 /** Data keys must survive verbatim: this name has to stay copy-pasteable. */
@@ -50,19 +50,20 @@ export const TreeEnvironmentVariables: TreeStory = {
       },
       concurrency: 4,
     },
+    path: [],
   },
 };
 
 export const TreeEmpty: TreeStory = {
-  args: { value: {} },
+  args: { value: {}, path: [] },
 };
 
 export const InlineCustomTags: InlineStory = {
   render: args => <InlineSpec {...args} />,
-  args: { value: customTags },
+  args: { value: customTags, path: ['customTags'] },
 };
 
 export const InlineTrafficPolicy: InlineStory = {
   render: args => <InlineSpec {...args} />,
-  args: { value: trafficPolicy },
+  args: { value: trafficPolicy, path: ['trafficPolicy'] },
 };

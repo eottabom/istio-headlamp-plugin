@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { isZtunnelDaemonSet, ztunnelPresence, ztunnelsFound } from '../lib/ztunnelPresence';
+import {
+  isCniDaemonSet,
+  isZtunnelDaemonSet,
+  pickDaemonSet,
+  ztunnelPresence,
+  ztunnelsFound,
+} from '../lib/ztunnelPresence';
 
 const ds = (name: string, labels: Record<string, string> = {}, numberReady?: number) => ({
   metadata: { name, labels },
@@ -96,5 +102,35 @@ describe('ztunnelsFound', () => {
     expect(
       ztunnelsFound(null, [at('mesh', 'zt', { 'app.kubernetes.io/name': 'ztunnel' })])
     ).toHaveLength(1);
+  });
+});
+
+describe('isCniDaemonSet', () => {
+  it('matches the chart label or a name starting istio-cni, in any namespace', () => {
+    const ds = (name: string, labels?: Record<string, string>) => ({
+      metadata: { name, namespace: 'cni', labels },
+    });
+    expect(isCniDaemonSet(ds('istio-cni-node'))).toBe(true);
+    expect(isCniDaemonSet(ds('node-agent', { 'k8s-app': 'istio-cni-node' }))).toBe(true);
+    expect(isCniDaemonSet(ds('calico-node'))).toBe(false);
+    expect(isCniDaemonSet(ds('ztunnel'))).toBe(false);
+  });
+});
+
+describe('pickDaemonSet', () => {
+  const ds = (namespace: string, ready?: number) => ({
+    jsonData: { metadata: { name: 'ztunnel', namespace }, status: { numberReady: ready } },
+  });
+  const old = ds('istio-system', 0);
+  const live = ds('ztunnel', 3);
+
+  it('keeps the object as listed, preferring one with a ready Pod', () => {
+    expect(pickDaemonSet([old], [old, live], false, isZtunnelDaemonSet)).toBe(live);
+    expect(pickDaemonSet([old], null, false, isZtunnelDaemonSet)).toBe(old);
+  });
+
+  it('reads the cluster-wide list alone once complete', () => {
+    expect(pickDaemonSet([old], [], true, isZtunnelDaemonSet)).toBeNull();
+    expect(pickDaemonSet([], [live], true, isZtunnelDaemonSet)).toBe(live);
   });
 });

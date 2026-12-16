@@ -34,6 +34,39 @@ export function isZtunnelDaemonSet(ds: DaemonSetLike): boolean {
 }
 
 /**
+ * An istio-cni DaemonSet. Its chart names it `istio-cni-node` and labels it
+ * `k8s-app: istio-cni-node` in whatever namespace it is installed
+ * (manifests/charts/istio-cni/templates/daemonset.yaml and _helpers.tpl at the
+ * 1.23.0, 1.25.0 and 1.28.0 tags); any name starting `istio-cni` is kept, as
+ * the search always did.
+ */
+export function isCniDaemonSet(ds: DaemonSetLike): boolean {
+  return (
+    ds.metadata?.labels?.['k8s-app'] === 'istio-cni-node' ||
+    Boolean(ds.metadata?.name?.startsWith('istio-cni'))
+  );
+}
+
+/**
+ * The DaemonSet `match` picks, as it was listed (Headlamp's object, which a
+ * page reads through `jsonData`), from the search next to istiod and the
+ * cluster-wide list: the cluster-wide list alone once complete, as in
+ * {@link ztunnelsFound}. One with a ready Pod, or no status yet, comes first:
+ * an old one left behind may have none while the one in use runs.
+ */
+export function pickDaemonSet<T extends DaemonSetLike>(
+  narrow: T[] | null | undefined,
+  all: T[] | null | undefined,
+  allComplete: boolean,
+  match: (ds: DaemonSetLike) => boolean
+): T | null {
+  const found = (allComplete ? all ?? [] : [...(narrow ?? []), ...(all ?? [])]).filter(ds =>
+    match(ds.jsonData ?? ds)
+  );
+  return found.find(ds => (ds.jsonData ?? ds).status?.numberReady !== 0) ?? found[0] ?? null;
+}
+
+/**
  * `found` as soon as one ztunnel DaemonSet reports a ready Pod, or has not
  * reported yet. `not-ready` and `missing` only once the cluster-wide list
  * came back whole: a DaemonSet left behind where the narrow search looks can

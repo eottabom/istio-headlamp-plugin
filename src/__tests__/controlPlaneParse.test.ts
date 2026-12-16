@@ -33,6 +33,7 @@ import {
   runningMeshConfigNames,
   sharesMeshConfig,
   stoppedMeshConfigNames,
+  trustedZtunnelNamespaces,
   withIstioSystem,
 } from '../lib/controlPlaneParse';
 import { istiodDeployment } from './injectorFixtures';
@@ -714,8 +715,52 @@ describe('dataPlaneStatus', () => {
     }
   });
 
-  it('does not wait on a pending fallback list once the lookup answered', () => {
-    expect(dataPlaneStatus({ ...discovered, istiodList: 'loading' }).loading).toBe(false);
+  // istiod's Deployment names the namespace ztunnel was installed in.
+  it("waits on istiod's Deployment only while a DaemonSet is not found", () => {
+    expect(dataPlaneStatus({ ...discovered, istiodList: 'loading' }).loading).toBe(true);
+    expect(
+      dataPlaneStatus({ ...discovered, istiodList: 'loading', ztunnelFound: true, cniFound: true })
+        .loading
+    ).toBe(false);
+  });
+
+  describe('with the cluster-wide DaemonSet list', () => {
+    it('settles a missing DaemonSet once the list is complete, whatever the namespaces said', () => {
+      for (const inputs of [
+        undiscovered,
+        { ...discovered, daemonSetErrors: [{ status: 403 }] },
+        { ...discovered, daemonSetsLoading: true },
+        { ...discovered, hiddenNamespaces: ['kube-system'] },
+      ]) {
+        expect(dataPlaneStatus({ ...inputs, clusterWide: 'complete' })).toMatchObject({
+          loading: false,
+          ztunnelUnknown: false,
+          cniUnknown: false,
+        });
+      }
+    });
+
+    it('waits for it while a DaemonSet is not found', () => {
+      expect(dataPlaneStatus({ ...discovered, clusterWide: 'loading' }).loading).toBe(true);
+      expect(
+        dataPlaneStatus({
+          ...discovered,
+          clusterWide: 'loading',
+          ztunnelFound: true,
+          cniFound: true,
+        }).loading
+      ).toBe(false);
+    });
+
+    it('falls back to the search next to istiod when it is refused', () => {
+      expect(dataPlaneStatus({ ...discovered, clusterWide: 'unreadable' })).toMatchObject({
+        loading: false,
+        ztunnelUnknown: false,
+      });
+      expect(dataPlaneStatus({ ...undiscovered, clusterWide: 'partial' })).toMatchObject({
+        ztunnelUnknown: true,
+      });
+    });
   });
 
   it('keeps DaemonSet failures unknown after a complete discovery', () => {
@@ -873,6 +918,41 @@ describe('dataPlaneNamespaces', () => {
       'mesh-b',
       'kube-system',
     ]);
+  });
+
+  // ztunnel's chart installed in a namespace of its own, which istiod names.
+  it('also looks where istiod trusts ztunnel', () => {
+    expect(dataPlaneNamespaces('istio-system', ['istio-system'], ['ztunnel'])).toEqual([
+      'istio-system',
+      'ztunnel',
+      'kube-system',
+    ]);
+  });
+});
+
+describe('trustedZtunnelNamespaces', () => {
+  const istiod = (env: { name: string; value?: string }[]) => ({
+    jsonData: { spec: { template: { spec: { containers: [{ name: 'discovery', env }] } } } },
+  });
+
+  it("reads the namespaces of istiod's CA_TRUSTED_NODE_ACCOUNTS", () => {
+    expect(
+      trustedZtunnelNamespaces([
+        istiod([{ name: 'CA_TRUSTED_NODE_ACCOUNTS', value: 'ztunnel/ztunnel' }]),
+        istiod([{ name: 'CA_TRUSTED_NODE_ACCOUNTS', value: 'istio-system/ztunnel, edge/zt' }]),
+      ])
+    ).toEqual(['edge', 'istio-system', 'ztunnel']);
+  });
+
+  it('skips an istiod without it, a value from elsewhere and a malformed account', () => {
+    expect(
+      trustedZtunnelNamespaces([
+        istiod([{ name: 'PILOT_ENABLE_AMBIENT', value: 'true' }]),
+        istiod([{ name: 'CA_TRUSTED_NODE_ACCOUNTS' }]),
+        istiod([{ name: 'CA_TRUSTED_NODE_ACCOUNTS', value: 'ztunnel,/x' }]),
+        {},
+      ])
+    ).toEqual([]);
   });
 });
 

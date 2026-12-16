@@ -5,10 +5,10 @@ import { ReactNode } from 'react';
 import { useParams } from 'react-router-dom';
 import { useMeshConfig } from '../../lib/meshConfig';
 import { MeshRoot, meshRoot } from '../../lib/policyScope';
-import { IstioObject } from '../../resources/base';
+import type { IstioObject } from '../../resources/base';
 import { AppliesTo } from './Badges';
 import { FullSpec } from './FullSpec';
-import { Row } from './SpecSection';
+import { nameValueRows, Row } from './SpecSection';
 
 export interface IstioDetailProps<T extends IstioObject = IstioObject> {
   resourceClass: any;
@@ -54,7 +54,7 @@ export function GenericDetail<T extends IstioObject>({
         namespace={namespace}
         withEvents
         extraInfo={(item: T | null) =>
-          item && headerInfo ? headerInfo(item, root).map(toNameValueRow) : []
+          item && headerInfo ? nameValueRows(headerInfo(item, root)) : []
         }
         extraSections={(item: T) => {
           if (!item) return [];
@@ -92,8 +92,4 @@ export function GenericDetail<T extends IstioObject>({
       />
     </Box>
   );
-}
-
-function toNameValueRow(row: Row) {
-  return { name: row.name, value: row.value };
 }

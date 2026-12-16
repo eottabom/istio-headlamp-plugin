@@ -15,7 +15,12 @@ export function destinationRuleHeaderInfo(dr: DestinationRule): Row[] {
   return [
     {
       name: 'Host',
-      value: dr.host ? <HostLink host={dr.host} namespace={dr.metadata.namespace} /> : undefined,
+      // Required, so one left out shows as a dash rather than a blank row.
+      value: dr.host ? (
+        <HostLink host={dr.host} namespace={dr.metadata.namespace} />
+      ) : (
+        <Mono>{undefined}</Mono>
+      ),
       hideIfEmpty: false,
     },
     {

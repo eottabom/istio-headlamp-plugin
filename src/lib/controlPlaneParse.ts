@@ -402,12 +402,52 @@ export function istiodWhere(found: {
  * so every namespace an istiod was found in is searched, one scaled to zero
  * included since they can stay behind when the control plane moves, and
  * they can stay in `istio-system` when only istiod was moved. GKE needs them in
- * `kube-system` for its node-critical priority class quota.
+ * `kube-system` for its node-critical priority class quota. ztunnel's chart
+ * can install it anywhere, and istiod then names that namespace
+ * (`trustedZtunnelNamespaces`), so it is searched too.
  */
-export function dataPlaneNamespaces(namespace: string, istiodNamespaces: string[] = []): string[] {
+export function dataPlaneNamespaces(
+  namespace: string,
+  istiodNamespaces: string[] = [],
+  trustedZtunnel: string[] = []
+): string[] {
   return [
-    ...new Set([namespace, ...istiodNamespaces, ISTIO_SYSTEM_NAMESPACE, KUBE_SYSTEM_NAMESPACE]),
+    ...new Set([
+      namespace,
+      ...istiodNamespaces,
+      ...trustedZtunnel,
+      ISTIO_SYSTEM_NAMESPACE,
+      KUBE_SYSTEM_NAMESPACE,
+    ]),
   ];
+}
+
+interface IstiodLike {
+  spec?: { template?: { spec?: { containers?: { env?: { name?: string; value?: string }[] }[] } } };
+  /** Headlamp's KubeObject keeps the object as Kubernetes returned it here. */
+  jsonData?: IstiodLike;
+}
+
+/**
+ * The namespaces the given istiods trust ztunnel in, from their
+ * `CA_TRUSTED_NODE_ACCOUNTS` (`<namespace>/<service account>`, comma-separated).
+ * The istiod chart sets it from `trustedZtunnelNamespace`, else istiod's own
+ * namespace, so a ztunnel installed in a namespace of its own is named there
+ * (istio-discovery templates/deployment.yaml at the 1.24.0 and 1.28.0 tags).
+ */
+export function trustedZtunnelNamespaces(istiods: IstiodLike[]): string[] {
+  const namespaces = new Set<string>();
+  for (const istiod of istiods) {
+    const containers = (istiod.jsonData ?? istiod).spec?.template?.spec?.containers ?? [];
+    for (const env of containers.flatMap(c => c.env ?? [])) {
+      if (env.name !== 'CA_TRUSTED_NODE_ACCOUNTS' || typeof env.value !== 'string') continue;
+      for (const account of env.value.split(',')) {
+        const [namespace, name] = account.trim().split('/');
+        if (namespace && name) namespaces.add(namespace);
+      }
+    }
+  }
+  return [...namespaces].sort();
 }
 
 /** Namespaces where DaemonSet listing failed with Forbidden. */
@@ -455,6 +495,11 @@ export interface DataPlaneInputs {
   istiodList: ListState;
   daemonSetsLoading: boolean;
   daemonSetErrors: ({ status?: number } | null | undefined)[] | null | undefined;
+  /**
+   * The cluster-wide DaemonSet list, an optional read: once complete, what it
+   * holds decides, and what it lacks is absent.
+   */
+  clusterWide?: ListState;
   ztunnelFound: boolean;
   cniFound: boolean;
 }
@@ -483,7 +528,8 @@ export interface DataPlaneStatus {
  * Whether a missing ztunnel or istio-cni is absent or only unseen. They are
  * looked for next to istiod, so a search that never learnt where istiod runs
  * proves nothing by coming back empty, however cleanly the fallback
- * namespaces answered. A DaemonSet that was found is found either way.
+ * namespaces answered. A DaemonSet that was found is found either way, and a
+ * complete cluster-wide list settles both.
  */
 export function dataPlaneStatus(inputs: DataPlaneInputs): DataPlaneStatus {
   const namespaceKnown = controlPlaneNamespaceKnown(inputs.runningIstiodFound, inputs.discovery);
@@ -492,9 +538,17 @@ export function dataPlaneStatus(inputs: DataPlaneInputs): DataPlaneStatus {
   // answer there would flash "unknown" before the real namespace is read.
   const namespacePending =
     !namespaceKnown && (inputs.discovery === 'loading' || inputs.istiodList === 'loading');
-  const loading = inputs.daemonSetsLoading || namespacePending;
+  // A complete cluster-wide list decides alone, whatever the namespaces said.
+  const settled = inputs.clusterWide === 'complete';
+  // Until it answers, or istiod's Deployment names ztunnel's namespace, a
+  // DaemonSet not found yet may still turn up elsewhere.
+  const searching =
+    !(inputs.ztunnelFound && inputs.cniFound) &&
+    (inputs.clusterWide === 'loading' || inputs.istiodList === 'loading');
+  const loading = !settled && (inputs.daemonSetsLoading || namespacePending || searching);
   const unknown = (found: boolean) =>
     !loading &&
+    !settled &&
     (dataPlaneResourceUnknown(inputs.daemonSetErrors, found) ||
       (!found && (!namespaceKnown || hidden.length > 0)));
   return {

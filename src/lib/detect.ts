@@ -14,13 +14,21 @@ import {
   ManagedControlPlane,
   managedControlPlanes,
   managedLookup,
+  trustedZtunnelNamespaces,
   useControlPlaneNamespace,
 } from './controlPlane';
 import { isIstioCrdGroup } from './detectParse';
 import { ISTIO_SYSTEM_NAMESPACE } from './labels';
 import { hiddenNamespaces, limitedOnlyBySettings } from './readScope';
 import { useCoveredList, useReadScope } from './useReadScope';
-import { ZtunnelPresence, ztunnelPresence, ztunnelsFound } from './ztunnelPresence';
+import {
+  isCniDaemonSet,
+  isZtunnelDaemonSet,
+  pickDaemonSet,
+  ZtunnelPresence,
+  ztunnelPresence,
+  ztunnelsFound,
+} from './ztunnelPresence';
 
 const CRD = K8s.ResourceClasses.CustomResourceDefinition;
 const Deployment = K8s.ResourceClasses.Deployment;
@@ -153,14 +161,14 @@ export interface MeshStatus {
   /** True when a ztunnel DaemonSet was found; this does not imply it is healthy. */
   ambientEnabled: boolean;
   /**
-   * A missing ztunnel could not be confirmed: DaemonSet listing failed, or
-   * the namespace istiod runs in was not found, so the one ztunnel sits in
-   * may not have been searched.
+   * A missing ztunnel could not be confirmed: the cluster-wide DaemonSet list
+   * was not whole, and listing failed next to istiod, or the namespace istiod
+   * runs in was not found, so the one ztunnel sits in may not have been searched.
    */
   ztunnelUnknown: boolean;
   /** A missing istio-cni DaemonSet could not be confirmed, for the same reasons. */
   cniUnknown: boolean;
-  /** The namespaces ztunnel and istio-cni were looked for in. */
+  /** The namespaces ztunnel and istio-cni were looked for in, besides the cluster-wide list. */
   dataPlaneNamespaces: string[];
   /** The control-plane namespace was not found, so only the fallback namespaces were searched. */
   dataPlaneNamespaceUnconfirmed: boolean;
@@ -192,20 +200,25 @@ export function useMeshStatus(cluster?: string): MeshStatus {
   const readScope = useReadScope();
   // Keyed by value: the list is rebuilt whenever the lookup refreshes.
   const istiodNamespacesKey = controlPlane.istiodNamespaces.join(',');
-  const dataPlane = useMemo(
-    () =>
-      dataPlaneNamespaces(
-        controlPlane.namespace,
-        istiodNamespacesKey ? istiodNamespacesKey.split(',') : []
-      ),
-    [controlPlane.namespace, istiodNamespacesKey]
-  );
   const { query: deploymentQuery, list: istiodList } = useCoveredList(Deployment, {
     namespace: controlPlane.namespace,
     cluster,
   });
   const [deployments] = deploymentQuery;
   const deploymentErrors = deploymentQuery.errors;
+  // Where istiod trusts ztunnel, which its chart may install anywhere.
+  const trustedKey = trustedZtunnelNamespaces((deployments ?? []).filter(isIstiod) as any[]).join(
+    ','
+  );
+  const dataPlane = useMemo(
+    () =>
+      dataPlaneNamespaces(
+        controlPlane.namespace,
+        istiodNamespacesKey ? istiodNamespacesKey.split(',') : [],
+        trustedKey ? trustedKey.split(',') : []
+      ),
+    [controlPlane.namespace, istiodNamespacesKey, trustedKey]
+  );
   // One namespace of the three can be forbidden while the others answer. The
   // tuple's error then holds only the first failure; `errors` names each
   // namespace that failed.
@@ -215,6 +228,14 @@ export function useMeshStatus(cluster?: string): MeshStatus {
   });
   const [daemonSets] = daemonSetQuery;
   const daemonSetErrors = daemonSetQuery.errors;
+  // An optional read, shared with useZtunnelPresence: ztunnel and istio-cni can
+  // run in any namespace, and once this list is whole it alone decides.
+  const { query: allDaemonSetQuery, list: allDaemonSetList } = useCoveredList(
+    DaemonSet,
+    cluster ? { cluster } : undefined
+  );
+  const [allDaemonSets] = allDaemonSetQuery;
+  const allDaemonSetState = allDaemonSetList.state;
   const { query: revisionQuery, list: revisionList } = useCoveredList(ControlPlaneRevision, {
     namespace: ISTIO_SYSTEM_NAMESPACE,
     cluster,
@@ -259,8 +280,9 @@ export function useMeshStatus(cluster?: string): MeshStatus {
       deploymentErrors,
       revisions: lookup,
     });
-    const ztunnel = (daemonSets ?? []).find(d => d.metadata.name.includes('ztunnel')) ?? null;
-    const cni = (daemonSets ?? []).find(d => d.metadata.name.includes('istio-cni')) ?? null;
+    const settled = allDaemonSetState === 'complete';
+    const ztunnel = pickDaemonSet(daemonSets, allDaemonSets, settled, isZtunnelDaemonSet);
+    const cni = pickDaemonSet(daemonSets, allDaemonSets, settled, isCniDaemonSet);
     const dataPlaneState = dataPlaneStatus({
       discovery: controlPlane.discovery,
       runningIstiodFound: hasRunningIstiod(istiod),
@@ -269,6 +291,7 @@ export function useMeshStatus(cluster?: string): MeshStatus {
       // false, which read as "no ztunnel" and flashed "not ambient".
       daemonSetsLoading: daemonSetQuery.isLoading || daemonSetListState === 'loading',
       daemonSetErrors,
+      clusterWide: allDaemonSetState,
       ztunnelFound: Boolean(ztunnel),
       cniFound: Boolean(cni),
       istiodHidden: controlPlane.istiodHidden,
@@ -329,6 +352,8 @@ export function useMeshStatus(cluster?: string): MeshStatus {
     daemonSetListState,
     daemonSets,
     daemonSetErrors,
+    allDaemonSets,
+    allDaemonSetState,
     gateways,
     gatewayError,
     gatewayQuery.isLoading,
@@ -341,10 +366,10 @@ export function useMeshStatus(cluster?: string): MeshStatus {
 
 /**
  * Whether a ztunnel runs in the cluster, as the Pod Mesh badge needs it.
- * Removing ztunnel leaves a Pod's redirection in place, and its chart can
- * install it in any namespace, so only this badge lists DaemonSets across the
- * cluster to tell that none runs. Every other page keeps the narrower search
- * of {@link useMeshStatus}. Components read it through
+ * Removing ztunnel leaves a Pod's redirection in place, so the badge says
+ * none runs only once the cluster-wide DaemonSet list came back whole, where
+ * {@link useMeshStatus} trusts its search next to istiod as well. Both read
+ * the same cluster-wide list. Components read it through
  * `useSharedZtunnelPresence`, which runs this once per cluster.
  */
 export function useZtunnelPresence(cluster?: string): ZtunnelPresence {

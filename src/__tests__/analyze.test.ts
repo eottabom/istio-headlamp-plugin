@@ -5,6 +5,7 @@ import {
   authorizationOperationsBrief,
   collectDestinationHosts,
   describeExportTo,
+  emptyRulesNote,
   ignoredTrustDomainEffects,
   l7Requirements,
   loadBalancerName,
@@ -868,5 +869,19 @@ describe('ztunnelRules per entry (measured on two ports)', () => {
       broadens: false,
       drops: false,
     });
+  });
+});
+
+// Unset rules never match. An ALLOW policy that matches nothing denies only
+// what no other ALLOW policy for the same workloads allows.
+describe('emptyRulesNote', () => {
+  it('says an ALLOW policy without rules leaves room for another ALLOW policy', () => {
+    expect(emptyRulesNote('ALLOW')).toBe(
+      "No rules, so this ALLOW policy matches nothing. Once an ALLOW policy applies to a workload, traffic no ALLOW policy matches is denied, so the selected workloads' traffic is denied unless another ALLOW policy for them allows it."
+    );
+  });
+
+  it.each(['DENY', 'CUSTOM', 'AUDIT'])('says a %s policy without rules matches nothing', action => {
+    expect(emptyRulesNote(action)).toBe(`No rules, so this ${action} policy matches nothing.`);
   });
 });

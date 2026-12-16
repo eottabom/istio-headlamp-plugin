@@ -4,6 +4,7 @@ import { Box, Chip, IconButton, InputAdornment, TextField, Typography } from '@m
 import { Fragment, ReactNode, useState } from 'react';
 import {
   attachmentKind,
+  emptyRulesNote,
   ignoredTrustDomainEffects,
   normaliseTargetRefs,
   ruleMatches,
@@ -552,7 +553,7 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
         {because} In an ALLOW policy a rule with any of the attributes listed below never matches
         there
         {coverage.allRules
-          ? ". No rule here can still match at ztunnel, so this policy allows nothing there. Once an ALLOW policy applies to a workload, traffic no ALLOW rule matches is denied, so the selected workloads' traffic is denied unless another ALLOW policy for them allows it."
+          ? ". No rule here can still match at ztunnel, so this policy allows nothing there. Once an ALLOW policy applies to a workload, traffic no ALLOW policy matches is denied, so the selected workloads' traffic is denied unless another ALLOW policy for them allows it."
           : ', so the traffic only those rules would allow is denied unless another ALLOW policy allows it; the other rules still apply.'}
       </Typography>
       {requirementList}
@@ -586,13 +587,7 @@ function RulesSection({ rules, action }: { rules?: AuthorizationRule[]; action: 
   if (!rules || rules.length === 0) {
     return (
       <SectionBox title="Rules">
-        <Typography variant="body2">
-          {action === 'ALLOW'
-            ? 'No rules. An ALLOW policy with no rules denies all traffic to the selected workloads.'
-            : action === 'DENY'
-            ? 'No rules. A DENY policy with no rules matches nothing.'
-            : 'No rules.'}
-        </Typography>
+        <Typography variant="body2">{emptyRulesNote(action)}</Typography>
       </SectionBox>
     );
   }

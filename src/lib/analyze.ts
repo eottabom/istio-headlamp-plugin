@@ -632,6 +632,21 @@ export function ruleMatches(rule: AuthorizationRule, filter: string): boolean {
   return ruleSearchTerms(rule).some(term => term.toLowerCase().includes(needle));
 }
 
+/**
+ * What an AuthorizationPolicy without rules does. Unset `rules` never match,
+ * whatever the action. For ALLOW that still denies: once an ALLOW policy
+ * applies to a workload, traffic no ALLOW policy matches is denied, so the
+ * workloads' traffic gets through only where another ALLOW policy allows it
+ * (security/v1beta1/authorization_policy.proto, `rules` and the evaluation
+ * order).
+ */
+export function emptyRulesNote(action: string): string {
+  if (action === 'ALLOW') {
+    return "No rules, so this ALLOW policy matches nothing. Once an ALLOW policy applies to a workload, traffic no ALLOW policy matches is denied, so the selected workloads' traffic is denied unless another ALLOW policy for them allows it.";
+  }
+  return `No rules, so this ${action} policy matches nothing.`;
+}
+
 /* ---------------------------------- ServiceEntry ---------------------------------- */
 
 export interface ServiceEntryLike {

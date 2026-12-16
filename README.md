@@ -17,9 +17,9 @@ Istio releases newer than this plugin.
 **2. Ambient mode is first-class.**
 Waypoints, ztunnel, `istio-cni`, namespace enrolment and the L4/L7 split are surfaced
 directly, including the two ways an L7 `AuthorizationPolicy` misses its mark: reaching ztunnel
-instead of a waypoint, where an ALLOW rule denies the traffic it was meant to allow and a DENY
-rule can block nothing, or binding to nothing at all and leaving the traffic it was meant to
-filter unchecked.
+instead of a waypoint, where an ALLOW rule never matches (so the traffic it was meant to allow
+is denied unless another ALLOW policy allows it) and a DENY rule can block nothing, or binding
+to nothing at all and leaving the traffic it was meant to filter unchecked.
 
 ![Demo](docs/images/demo.gif)
 
@@ -169,9 +169,10 @@ Every page ends with a **Full spec** section, so nothing in the resource is ever
   L7 policies attached to it, and a warning for waypoints nothing routes through.
 - **L7 enforcement check**: an `AuthorizationPolicy` with HTTP attributes is checked
   against what actually enforces it: a waypoint, a sidecar, ztunnel, or nothing. Under
-  ztunnel an ALLOW rule **denies** the traffic it meant to allow, and a DENY rule blocks
-  **nothing** or **more than written**. A `targetRef` to a Service with no waypoint is
-  **not enforced** at all. A misspelt `use-waypoint` label is caught too.
+  ztunnel an ALLOW rule **never matches**, so the traffic it meant to allow is denied unless
+  another ALLOW policy allows it, and a DENY rule blocks **nothing** or **more than written**.
+  A `targetRef` to a Service with no waypoint is **not enforced** at all. A misspelt
+  `use-waypoint` label is caught too.
 - **Mesh column**: Headlamp's Pod and workload lists gain an `Ambient` / `Sidecar` /
   `Out of mesh` column, from what istio-cni and the injector actually did, not from
   namespace labels. A yellow chip flags a Pod meant for ambient that ztunnel does not

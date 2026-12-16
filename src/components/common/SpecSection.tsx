@@ -14,6 +14,16 @@ function isEmpty(v: ReactNode): boolean {
 }
 
 /**
+ * The rows to hand Headlamp's NameValueTable, which shows every row it gets:
+ * empty ones go unless they keep `hideIfEmpty: false`.
+ */
+export function nameValueRows(rows: Row[] | undefined): { name: ReactNode; value?: ReactNode }[] {
+  return (rows ?? [])
+    .filter(r => r.hideIfEmpty === false || !isEmpty(r.value))
+    .map(({ name, value }) => ({ name, value }));
+}
+
+/**
  * A titled block of name/value rows that drops empty rows automatically.
  *
  * Istio specs are mostly optional fields, so a naive table renders a wall of
@@ -31,7 +41,7 @@ export function SpecSection({
   children?: ReactNode;
   emptyMessage?: string;
 }) {
-  const visible = (rows ?? []).filter(r => r.hideIfEmpty === false || !isEmpty(r.value));
+  const visible = nameValueRows(rows);
 
   if (visible.length === 0 && !children) {
     if (!emptyMessage) return null;
@@ -46,9 +56,7 @@ export function SpecSection({
 
   return (
     <SectionBox title={title}>
-      {visible.length > 0 && (
-        <NameValueTable rows={visible.map(({ name, value }) => ({ name, value }))} />
-      )}
+      {visible.length > 0 && <NameValueTable rows={visible} />}
       {children}
     </SectionBox>
   );

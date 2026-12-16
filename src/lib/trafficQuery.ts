@@ -20,6 +20,9 @@
  * every label, which Prometheus refuses in one vector: each metric is computed apart,
  * tagged with label_replace, and summed.
  *
+ * The cluster of each end is kept: in a mesh of several clusters, a peer in another
+ * one is drawn apart from the workloads of this one, whatever its name.
+ *
  * Aggregation and filtering happen in Prometheus: a refresh costs one query whatever
  * the size of the cluster.
  */
@@ -40,6 +43,8 @@ export const DEFAULT_WINDOW: Window = '5m';
 const WL =
   'source_workload_namespace, source_workload, destination_workload_namespace, destination_workload';
 const NS = 'source_workload_namespace, destination_workload_namespace';
+/** Istio's cluster ID of each end. */
+const CLUSTERS = 'source_cluster, destination_cluster';
 /** The `app` label of each end, kept so the map can group workloads by app. */
 const APPS = 'source_app, destination_app';
 /** The policy, and who reported it: `unknown` means plaintext only from a destination. */
@@ -72,7 +77,7 @@ const scoped =
 
 /** One reporter's bytes per second, per workload pair and policy, each metric tagged. */
 function reported(reporter: string, window: string, scope: Scope): string {
-  const by = `${WL}, ${APPS}, ${POLICY}`;
+  const by = `${WL}, ${CLUSTERS}, ${APPS}, ${POLICY}`;
   const one = (metric: string) =>
     `label_replace(${scope(
       m => `sum by (${by}) (rate(${metric}{reporter="${reporter}"${m}}[${window}]))`
@@ -81,19 +86,19 @@ function reported(reporter: string, window: string, scope: Scope): string {
 }
 
 /**
- * Destination reports, and source reports of the pairs no destination reports.
- * `drop`, an `unless` clause, leaves out workload pairs before they are summed.
+ * Destination reports, and source reports of the pairs no destination reports. `tag`
+ * labels workload pairs before they are summed.
  */
-function flows(by: string, window: string, scope: Scope, drop = ''): string {
+function flows(by: string, window: string, scope: Scope, tag?: (pairs: string) => string): string {
   const dst = reported('destination', window, scope);
   const src = reported('source', window, scope);
-  const pairs = `${dst} or (${src} unless on (${WL}) ${dst})`;
-  return `sum by (${by}) (${drop ? `(${pairs}) ${drop}` : pairs})`;
+  const pairs = `${dst} or (${src} unless on (${WL}, ${CLUSTERS}) ${dst})`;
+  return `sum by (${by}) (${tag ? tag(`(${pairs})`) : pairs})`;
 }
 
 /** Bytes per second between namespaces. */
 export function namespaceTrafficQuery(window: Window = DEFAULT_WINDOW): string {
-  return flows(`${NS}, ${POLICY}`, window, scoped([]));
+  return flows(`${NS}, ${CLUSTERS}, ${POLICY}`, window, scoped([]));
 }
 
 /**
@@ -101,7 +106,7 @@ export function namespaceTrafficQuery(window: Window = DEFAULT_WINDOW): string {
  * peers in any namespace.
  */
 export function workloadTrafficQuery(namespaces: string[], window = DEFAULT_WINDOW): string {
-  return flows(`${WL}, ${APPS}, ${POLICY}`, window, scoped(namespaces));
+  return flows(`${WL}, ${CLUSTERS}, ${APPS}, ${POLICY}`, window, scoped(namespaces));
 }
 
 /** The history of a node: the last 24 h, a point every 10 minutes. */
@@ -132,8 +137,7 @@ export interface HistoryTarget {
 
 /**
  * The matchers that pick the flows of `target` on one side, `source` or `destination`.
- * Alone, the other end is kept to the target's peers, and a namespace leaves its own
- * traffic out, as the map does not draw it.
+ * Alone, the other end is kept to the target's peers.
  */
 function endOf(target: HistoryTarget, side: 'source' | 'destination', alone = true): string {
   const other = side === 'source' ? 'destination' : 'source';
@@ -142,51 +146,48 @@ function endOf(target: HistoryTarget, side: 'source' | 'destination', alone = tr
     alone && target.peers?.length ? `, ${other}_workload_namespace=~"${anyOf(target.peers)}"` : '';
   if (target.workload) return `${ns}, ${side}_workload="${esc(target.workload)}"${peers}`;
   if (target.app) return `${ns}, ${side}_app="${esc(target.app)}"${peers}`;
-  return alone ? `${ns}, ${other}_workload_namespace!="${esc(target.namespace)}"${peers}` : ns;
+  return `${ns}${peers}`;
 }
 
 /**
- * An `unless` that leaves out the flows whose `side` end is the workload or app
- * `target` itself, such as replicas of a StatefulSet talking to each other: the map
- * draws no edge from a node to itself. Two labels have to match together, so they are
- * compared to a one-series vector holding them. A namespace has a matcher for it.
+ * Labels `self="1"` the flows whose `side` end has the name of `target`, such as replicas
+ * of a StatefulSet talking to each other or a namespace's own traffic. The map draws no
+ * edge from a node to itself, but draws one between namesakes of two clusters, so the
+ * parser leaves them out by their clusters. A workload's or app's name is joined into
+ * one `peer` label, which the sum drops.
  */
-function notItself(target: HistoryTarget, side: 'source' | 'destination'): string {
-  const name: [string, string] | null = target.workload
-    ? [`${side}_workload`, target.workload]
-    : target.app
-    ? [`${side}_app`, target.app]
-    : null;
-  if (!name) return '';
-  const labels: [string, string][] = [[`${side}_workload_namespace`, target.namespace], name];
-  const itself = labels.reduce(
-    (v, [label, value]) => `label_replace(${v}, "${label}", "${esc(value)}", "", "")`,
-    'vector(1)'
-  );
-  return `unless on (${labels.map(l => l[0]).join(', ')}) ${itself}`;
+function tagItself(target: HistoryTarget, side: 'source' | 'destination') {
+  const name = target.workload ? 'workload' : target.app ? 'app' : null;
+  const ns = `${side}_workload_namespace`;
+  return (pairs: string) =>
+    name
+      ? `label_replace(label_join(${pairs}, "peer", "/", "${ns}", "${side}_${name}"), ` +
+        `"self", "1", "peer", "${anyOf([`${target.namespace}/${target.workload ?? target.app}`])}")`
+      : `label_replace(${pairs}, "self", "1", "${ns}", "${anyOf([target.namespace])}")`;
 }
 
 /**
- * In and Out of a node per security policy and reporter, for a range query: one query,
- * with a `dir` label, counted once as on the map.
+ * In and Out of a node per security policy, reporter and clusters, for a range query: one
+ * query, with a `dir` label, counted once as on the map.
  */
 export function historyQuery(target: HistoryTarget): string {
   const side = (dir: 'in' | 'out') => {
     const [end, other] =
       dir === 'in' ? (['destination', 'source'] as const) : (['source', 'destination'] as const);
     const m = endOf(target, end);
-    const sum = flows(POLICY, HISTORY.window, inner => inner(m), notItself(target, other));
+    const by = `${POLICY}, ${CLUSTERS}, self`;
+    const sum = flows(by, HISTORY.window, inner => inner(m), tagItself(target, other));
     return `label_replace(${sum}, "dir", "${dir}", "", "")`;
   };
   return `${side('in')} or ${side('out')}`;
 }
 
 /**
- * The flow from `from` to `to` per security policy and reporter, for a range query: what
- * an edge carries, counted once as on the map, tagged as the In of `to`.
+ * The flow from `from` to `to` per security policy, reporter and clusters, for a range
+ * query: what an edge carries, counted once as on the map, tagged as the In of `to`.
  */
 export function flowHistoryQuery(from: HistoryTarget, to: HistoryTarget): string {
   const m = endOf(from, 'source', false) + endOf(to, 'destination', false);
-  const sum = flows(POLICY, HISTORY.window, inner => inner(m));
-  return `label_replace(${sum}, "dir", "in", "", "")`;
+  const sum = flows(`${POLICY}, ${CLUSTERS}`, HISTORY.window, inner => inner(m));
+  return `label_replace(label_replace(${sum}, "dir", "in", "", ""), "edge", "true", "", "")`;
 }

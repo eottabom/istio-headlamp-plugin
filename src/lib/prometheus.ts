@@ -1,4 +1,4 @@
-import { ApiProxy, ConfigStore, Utils } from '@kinvolk/headlamp-plugin/lib';
+import { ApiProxy, ConfigStore } from '@kinvolk/headlamp-plugin/lib';
 import { useEffect, useState } from 'react';
 import {
   Candidate,
@@ -111,11 +111,10 @@ async function lookup(
 }
 
 /**
- * The Prometheus of this cluster: the one this plugin's settings give it, else the one
+ * The Prometheus of `cluster`: the one this plugin's settings give it, else the one
  * the Prometheus plugin has, else a well-known service with Istio metrics.
  */
-export function usePrometheus(): PrometheusState {
-  const cluster = Utils.getCluster() ?? '';
+export function usePrometheus(cluster: string): PrometheusState {
   const set = settingFor(settingsStore.useConfig()()?.prometheus, cluster);
   const setting = set && 'endpoint' in set ? set.endpoint : null;
   const invalid = set && 'invalid' in set ? set.invalid : null;

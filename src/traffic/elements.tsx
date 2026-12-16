@@ -45,6 +45,8 @@ const KIND_COLOR: Record<TrafficNode['kind'] | 'app', string> = {
   // Outside the mesh: a quiet slate, and a dotted border.
   'outside-in': hue(250, 0.03),
   'outside-out': hue(250, 0.03),
+  // Another cluster of the mesh: the slate of what is not here, with a solid border.
+  remote: hue(250, 0.06),
   fold: hue(215, 0),
 };
 
@@ -333,6 +335,7 @@ const KIND_TEXT: Record<TrafficNode['kind'], string> = {
   workload: 'Workload',
   'outside-in': 'External, in',
   'outside-out': 'External, out',
+  remote: 'Other cluster',
   fold: 'Folded',
 };
 
@@ -340,6 +343,7 @@ const KIND_TEXT: Record<TrafficNode['kind'], string> = {
 const OTHER_ICONS: Partial<Record<TrafficNode['kind'], string>> = {
   'outside-in': 'mdi:earth',
   'outside-out': 'mdi:earth',
+  remote: 'mdi:hexagon-multiple-outline',
   // Our own blue rather than the Map's teal, like the other kinds on this map.
   workload: 'mdi:cube-outline',
   fold: 'mdi:layers-outline',

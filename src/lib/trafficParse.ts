@@ -13,6 +13,22 @@ export const OUTSIDE_OUT = '@outside-out';
 export const isOutside = (peer: string) => peer === OUTSIDE_IN || peer === OUTSIDE_OUT;
 
 /**
+ * A peer in another cluster of the mesh, by the cluster ID Istio reports: one node per
+ * cluster. Its workloads are not looked up here, as a workload of the same name in
+ * this cluster is another one.
+ */
+const REMOTE = '@cluster:';
+export const remoteId = (cluster: string) => `${REMOTE}${cluster}`;
+export const isRemote = (peer: string) => peer.startsWith(REMOTE);
+export const remoteCluster = (peer: string) => peer.slice(REMOTE.length);
+
+/** A peer as the panel names it. */
+export function peerLabel(peer: string): string {
+  if (isOutside(peer)) return 'Outside the mesh';
+  return isRemote(peer) ? `Cluster ${remoteCluster(peer)}` : peer;
+}
+
+/**
  * The `connection_security_policy` of a flow. A destination knows it: a sidecar says
  * `mutual_tls` or `none`, ztunnel `mutual_tls` over HBONE and `unknown` for plaintext.
  * A sidecar source always says `unknown`, and ztunnel as a source says `mutual_tls` only
@@ -31,7 +47,7 @@ function securityOf(m: Labels): Security {
 }
 
 interface Ends {
-  /** `namespace`, `namespace/workload`, OUTSIDE_IN or OUTSIDE_OUT. */
+  /** `namespace`, `namespace/workload`, OUTSIDE_IN, OUTSIDE_OUT or a remoteId. */
   source: string;
   target: string;
   /** The `app` label of each end, when the series has it. */
@@ -61,17 +77,43 @@ function peerOf(m: Labels, side: 'source' | 'destination', outside: string): str
   return unknown(wl) ? outside : `${ns}/${wl}`;
 }
 
+/** The cluster ID of a peer of the mesh whose cluster Istio did not report. */
+const UNKNOWN_CLUSTER = 'unknown';
+
+/**
+ * Whether one end of a series is in the reporter's cluster, the one whose Prometheus
+ * answers. With no cluster label on either end (one cluster, or an Istio that does not
+ * report them), every end is taken as there; with one, only an end of the same cluster.
+ */
+function inReporterCluster(m: Labels, side: 'source' | 'destination'): boolean {
+  const here = m[m.reporter === 'source' ? 'source_cluster' : 'destination_cluster'];
+  const cluster = m[`${side}_cluster`];
+  return (unknown(here) && unknown(cluster)) || cluster === here;
+}
+
+/**
+ * One end, or a remoteId when it is not in the reporter's cluster: one of its cluster,
+ * or of UNKNOWN_CLUSTER for a workload whose cluster Istio did not report.
+ */
+function endOf(m: Labels, side: 'source' | 'destination', outside: string): string {
+  const peer = peerOf(m, side, outside);
+  if (inReporterCluster(m, side)) return peer;
+  const cluster = m[`${side}_cluster`];
+  if (!unknown(cluster)) return remoteId(cluster!);
+  return isOutside(peer) ? peer : remoteId(UNKNOWN_CLUSTER);
+}
+
 /** Both ends and the rate of a series; null for a zero rate or two unknown ends. */
 function read(s: Sample): { m: Labels; rate: number; ends: Ends } | null {
   const m = s.metric ?? {};
   const rate = Number(s.value?.[1] ?? 0);
   const ends: Ends = {
-    source: peerOf(m, 'source', OUTSIDE_IN),
-    target: peerOf(m, 'destination', OUTSIDE_OUT),
+    source: endOf(m, 'source', OUTSIDE_IN),
+    target: endOf(m, 'destination', OUTSIDE_OUT),
   };
   if (!(rate > 0) || (isOutside(ends.source) && isOutside(ends.target))) return null;
-  if (!unknown(m.source_app)) ends.sourceApp = m.source_app;
-  if (!unknown(m.destination_app)) ends.targetApp = m.destination_app;
+  if (!unknown(m.source_app) && !isRemote(ends.source)) ends.sourceApp = m.source_app;
+  if (!unknown(m.destination_app) && !isRemote(ends.target)) ends.targetApp = m.destination_app;
   return { m, rate, ends };
 }
 
@@ -121,9 +163,23 @@ interface RangeSample {
 }
 
 /**
+ * Whether a series of historyQuery or flowHistoryQuery is a flow the map draws for the
+ * node or edge read. The query picks the ends by name only: the node must be the one of
+ * this cluster, and so must both ends of an edge (`edge`). A flow of the node with itself
+ * (`self`) is drawn only between two clusters.
+ */
+function drawnFlow(m: Labels, dir: 'in' | 'out'): boolean {
+  const [end, peer] =
+    dir === 'in' ? (['destination', 'source'] as const) : (['source', 'destination'] as const);
+  if (!inReporterCluster(m, end)) return false;
+  if (m.edge === 'true') return inReporterCluster(m, peer);
+  return m.self !== '1' || !inReporterCluster(m, peer);
+}
+
+/**
  * A range query of historyQuery -> the In and Out points of every step from `start` to
- * `end` (seconds), oldest first. A series is read as the map reads a flow (securityOf); a
- * security with no sample at a time Prometheus has others counts as 0.
+ * `end` (seconds), oldest first. A series is read as the map reads a flow (drawnFlow,
+ * securityOf); a security with no sample at a time Prometheus has others counts as 0.
  */
 export function historyFromResult(
   result: RangeSample[] | null | undefined,
@@ -133,6 +189,7 @@ export function historyFromResult(
   for (const s of result ?? []) {
     const dir = s.metric?.dir;
     if (dir !== 'in' && dir !== 'out') continue;
+    if (!drawnFlow(s.metric ?? {}, dir)) continue;
     const security = securityOf(s.metric ?? {});
     for (const [at, v] of s.values ?? []) {
       const rate = Number(v);

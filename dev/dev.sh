@@ -10,6 +10,8 @@
 # Env: CLUSTER (istio-dev), PORT (4466; e2e uses 4476), BASE_PORT (4467; e2e
 #      uses 4477), HEADLAMP_IMAGE, PROFILE=base to also start Headlamp under
 #      /headlamp. e2e always starts both and runs the tests against each.
+#      SECOND_CLUSTER=1 lists the cluster a second time, as kind-<cluster>-b, to
+#      try several clusters by hand; e2e always does.
 # e2e runs in its own compose project and folder, so it never touches a
 # Headlamp left running by `serve`.
 set -euo pipefail
@@ -19,7 +21,7 @@ export CLUSTER="${CLUSTER:-istio-dev}"
 
 if [ "${1:-}" = e2e ]; then
   export PORT="${PORT:-4476}" BASE_PORT="${BASE_PORT:-4477}" PROFILE=base \
-    DEV_DIR="$PWD/.dev-e2e" COMPOSE_PROJECT_NAME=istio-headlamp-e2e
+    DEV_DIR="$PWD/.dev-e2e" COMPOSE_PROJECT_NAME=istio-headlamp-e2e SECOND_CLUSTER=1
 else
   export PORT="${PORT:-4466}" DEV_DIR="$PWD/.dev"
 fi
@@ -46,6 +48,12 @@ prepare() {
   # Done before touching the plugin so a missing cluster fails early. The
   # folders themselves are kept: deleting them would orphan the bind mounts.
   kind get kubeconfig --name "$CLUSTER" --internal >"$DEV_DIR/kube/config"
+  # The same cluster under a second name, which Headlamp lists as another
+  # cluster: the tests select both to check that each map reads its own.
+  if [ "${SECOND_CLUSTER:-}" = 1 ]; then
+    kubectl config set-context "kind-${CLUSTER}-b" --cluster "kind-${CLUSTER}" \
+      --user "kind-${CLUSTER}" --kubeconfig "$DEV_DIR/kube/config" >/dev/null
+  fi
   rm -rf "$DEV_DIR/plugins/istio-headlamp-plugin"
   install_to "$DEV_DIR/plugins/istio-headlamp-plugin"
   chmod -R a+rX "$DEV_DIR"

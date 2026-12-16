@@ -6,6 +6,7 @@ import {
   isOutside,
   OUTSIDE_IN,
   OUTSIDE_OUT,
+  remoteId,
   withNow,
 } from '../lib/trafficParse';
 
@@ -28,6 +29,7 @@ const ns = (sns: string, dns: string, extra = {}, v = 1) =>
   sample({ source_workload_namespace: sns, destination_workload_namespace: dns, ...extra }, v);
 const mtls = { connection_security_policy: 'mutual_tls' };
 const unreported = { connection_security_policy: 'unknown' };
+const mtlsFlow = (bytesPerSec: number) => ({ security: 'mtls' as const, bytesPerSec });
 
 describe('flowsFromResult', () => {
   it('reads namespace pairs and tells mTLS from the rest', () => {
@@ -70,6 +72,82 @@ describe('flowsFromResult', () => {
       { source: 'a/web', target: 'b/db', security: 'mtls', bytesPerSec: 3 },
       { source: 'a/web', target: OUTSIDE_OUT, security: 'unknown', bytesPerSec: 3 },
     ]);
+  });
+
+  it('draws a peer of another cluster as that cluster, never as a local workload', () => {
+    const at = (reporter: string, from: string, to: string) => ({
+      ...mtls,
+      reporter,
+      source_cluster: from,
+      destination_cluster: to,
+      source_app: 'web',
+      destination_app: 'web',
+    });
+    expect(
+      flowsFromResult([
+        // B's web calls this cluster's web: same name, another workload.
+        wl('shop', 'web', 'shop', 'web', at('destination', 'b', 'a'), 1),
+        wl('shop', 'web', 'shop', 'api', at('source', 'a', 'b'), 2),
+        wl('shop', 'web', 'shop', 'api', at('destination', 'a', 'a'), 4),
+        ns('shop', 'shop', at('destination', 'b', 'a'), 8),
+      ])
+    ).toEqual([
+      { source: remoteId('b'), target: 'shop/web', targetApp: 'web', ...mtlsFlow(1) },
+      { source: 'shop/web', target: remoteId('b'), sourceApp: 'web', ...mtlsFlow(2) },
+      {
+        source: 'shop/web',
+        target: 'shop/api',
+        sourceApp: 'web',
+        targetApp: 'web',
+        ...mtlsFlow(4),
+      },
+      { source: remoteId('b'), target: 'shop', targetApp: 'web', ...mtlsFlow(8) },
+    ]);
+  });
+
+  it('places a peer only when both clusters are known, or neither', () => {
+    const at = (reporter: string, from?: string, to?: string) => ({
+      ...mtls,
+      reporter,
+      ...(from && { source_cluster: from }),
+      ...(to && { destination_cluster: to }),
+    });
+    expect(
+      flowsFromResult([
+        // Its cluster is unknown, so it may be anywhere: not the local db.
+        wl('shop', 'web', 'shop', 'db', at('destination', 'unknown', 'b'), 1),
+        wl('shop', 'web', 'shop', 'db', at('source', 'a', 'unknown'), 2),
+        // The reporter's cluster is unknown: the peer's cluster may not be this one.
+        wl('shop', 'web', 'shop', 'db', at('destination', 'b', 'unknown'), 4),
+        // No cluster at all: one cluster, every end is local.
+        wl('shop', 'web', 'shop', 'db', at('destination'), 8),
+        wl('shop', 'web', 'shop', 'db', at('destination', 'unknown', 'unknown'), 16),
+        // Outside the mesh, whatever its cluster.
+        wl('shop', 'web', 'unknown', 'unknown', at('source', 'a', 'unknown'), 32),
+      ])
+    ).toEqual([
+      { source: remoteId('unknown'), target: 'shop/db', ...mtlsFlow(1) },
+      { source: 'shop/web', target: remoteId('unknown'), ...mtlsFlow(2) },
+      { source: remoteId('b'), target: 'shop/db', ...mtlsFlow(4) },
+      { source: 'shop/web', target: 'shop/db', ...mtlsFlow(24) },
+      { source: 'shop/web', target: OUTSIDE_OUT, ...mtlsFlow(32) },
+    ]);
+  });
+
+  // The limit the README states: a Prometheus shared by clusters mixes their own flows.
+  it("takes every reporter's cluster as the map's, as one Prometheus serves one cluster", () => {
+    const within = (cluster: string) => ({
+      ...mtls,
+      reporter: 'destination',
+      source_cluster: cluster,
+      destination_cluster: cluster,
+    });
+    expect(
+      flowsFromResult([
+        wl('shop', 'web', 'shop', 'db', within('a'), 1),
+        wl('shop', 'web', 'shop', 'db', within('b'), 2),
+      ])
+    ).toEqual([{ source: 'shop/web', target: 'shop/db', ...mtlsFlow(3) }]);
   });
 
   it('drops zero rates and flows unknown at both ends', () => {
@@ -150,6 +228,83 @@ describe('historyFromResult', () => {
     );
     expect(h.in.every(p => p.mtls === null)).toBe(true);
     expect(historyFromResult(undefined, range).out).toHaveLength(3);
+  });
+
+  describe('in a mesh of several clusters, as the map of cluster b', () => {
+    const flow = (dir: string, from: string, to: string, v: string, extra = {}) => ({
+      metric: {
+        dir,
+        connection_security_policy: 'mutual_tls',
+        reporter: 'destination',
+        source_cluster: from,
+        destination_cluster: to,
+        ...extra,
+      },
+      values: [[600, v]] as [number, string][],
+    });
+    const mtlsAt600 = (h: { in: { mtls: number | null }[]; out: { mtls: number | null }[] }) => ({
+      in: h.in[0].mtls,
+      out: h.out[0].mtls,
+    });
+
+    it("reads a node's flows with any peer, and none of a namesake elsewhere", () => {
+      // b's db, In: from b's web (1) and from a's web (2).
+      const h = historyFromResult(
+        [
+          flow('in', 'b', 'b', '1'),
+          flow('in', 'a', 'b', '2'),
+          // Out of a's db, reported by its peer in b: a's db is not this node.
+          flow('out', 'a', 'b', '4'),
+        ],
+        range
+      );
+      expect(mtlsAt600(h)).toEqual({ in: 3, out: null });
+    });
+
+    it("reads an edge's flows only when both ends are in this cluster", () => {
+      // b's web -> b's db; a's web -> b's db is another edge, from cluster a.
+      const edge = { edge: 'true' };
+      const h = historyFromResult(
+        [flow('in', 'b', 'b', '1', edge), flow('in', 'a', 'b', '2', edge)],
+        range
+      );
+      expect(mtlsAt600(h).in).toBe(1);
+    });
+
+    it('leaves out a node with itself, but not with its namesake of another cluster', () => {
+      const self = { self: '1' };
+      const h = historyFromResult(
+        [flow('in', 'b', 'b', '1', self), flow('in', 'a', 'b', '2', self)],
+        range
+      );
+      expect(mtlsAt600(h).in).toBe(2);
+    });
+
+    it('reads every flow when no cluster is reported, as before', () => {
+      const h = historyFromResult(
+        [
+          {
+            metric: {
+              dir: 'in',
+              connection_security_policy: 'mutual_tls',
+              reporter: 'destination',
+            },
+            values: [[600, '1']] as [number, string][],
+          },
+          {
+            metric: {
+              dir: 'in',
+              connection_security_policy: 'mutual_tls',
+              reporter: 'destination',
+              self: '1',
+            },
+            values: [[600, '2']] as [number, string][],
+          },
+        ],
+        range
+      );
+      expect(mtlsAt600(h).in).toBe(1);
+    });
   });
 });
 

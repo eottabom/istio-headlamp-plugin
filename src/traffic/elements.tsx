@@ -556,6 +556,7 @@ export const TrafficEdgeView = memo((props: EdgeProps) => {
       via: [],
       arrow: ARROW,
       ends: [0, 0],
+      base: { x: props.targetX, y: props.targetY - ARROW },
       label: { x: props.sourceX, y: props.sourceY },
     },
     width

@@ -7,6 +7,7 @@ import {
   edgeFlows,
   edgeFocus,
   EdgeKind,
+  focusGraph,
   foldId,
   GraphView,
   historyTarget,
@@ -17,6 +18,7 @@ import {
   nodeTraffic,
   openedNamespace,
   structureKey,
+  walkTo,
 } from '../lib/trafficGraph';
 import { Flow, OUTSIDE_IN, OUTSIDE_OUT, remoteId } from '../lib/trafficParse';
 
@@ -338,6 +340,44 @@ describe('edgeFocus and drawnNode', () => {
     expect(drawnNode(g, 'a', 'mon')).toBe('a');
     expect(drawnNode(g, 'ns3', 'mon')).toBe(foldId('mon', 'out'));
     expect(drawnNode(g, 'gone', 'mon')).toBeNull();
+  });
+});
+
+describe('focusGraph and walkTo', () => {
+  // a -> b -> c -> d, and a -> e
+  const chain = () =>
+    buildGraph(
+      [
+        flow('a', 'b', 'mtls'),
+        flow('b', 'c', 'mtls'),
+        flow('c', 'd', 'mtls'),
+        flow('a', 'e', 'no-mtls'),
+      ],
+      top
+    );
+
+  it('keeps only the selection and its peers, and what the whole map hides', () => {
+    const g = chain();
+    const f = focusGraph(g, neighbourhood(g, 'b'));
+    expect(f.nodes.map(n => n.id).sort()).toEqual(['a', 'b', 'c']);
+    expect(f.edges.map(e => e.id).sort()).toEqual(['a>b:mtls', 'b>c:mtls']);
+    expect(f.hidden).toBe(g.hidden);
+  });
+
+  it('draws the whole map when nothing is selected', () => {
+    const g = chain();
+    expect(focusGraph(g, null)).toBe(g);
+  });
+
+  it('walks on to a peer, back along the trail, or starts again off it', () => {
+    const g = chain();
+    expect(walkTo([], 'a', g)).toEqual(['a']);
+    expect(walkTo(['a'], 'b', g)).toEqual(['a', 'b']);
+    expect(walkTo(['a', 'b'], 'c', g)).toEqual(['a', 'b', 'c']);
+    // Against the flow too: a peer is a peer whichever way the bytes go.
+    expect(walkTo(['c'], 'b', g)).toEqual(['c', 'b']);
+    expect(walkTo(['a', 'b', 'c'], 'a', g)).toEqual(['a']);
+    expect(walkTo(['a', 'b', 'c'], 'e', g)).toEqual(['e']);
   });
 });
 

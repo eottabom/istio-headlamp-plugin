@@ -59,6 +59,11 @@ export interface Route {
    * of the side of its source and into the side of its target, as LEAN_OUT and LEAN_IN.
    */
   ends: [number, number];
+  /**
+   * Where the curve the layout kept clear of nodes and boxes ends, behind the arrowhead:
+   * drawn as it is, so that the line drawn is the line checked.
+   */
+  base: Point;
   /** Where its rate goes, clear of the nodes and of the rates shown with it. */
   label: Point;
 }
@@ -72,7 +77,9 @@ export interface Layout {
 }
 
 /** Space between rows of nodes, and around the map. */
-const ROW_GAP = 160;
+const ROW_GAP = 120;
+/** Space between rows of namespace boxes: as much between them as between rows in one. */
+const BOX_GAP = ROW_GAP + BOX_TITLE + BOX_PAD;
 const MARGIN = 20;
 /** Room an edge keeps beside the nodes of a row it passes. */
 const GAP_MARGIN = 20;
@@ -123,33 +130,490 @@ type Plan =
   | { way: 'down'; rows: Pass[]; slope: number }
   | { way: 'up'; from: Pass; rows: Pass[]; to: Pass; slope: number };
 
-export function layoutGraph(graph: TrafficGraph): Layout {
+/** How many rows more an edge drawn up the map costs than one drawn down. */
+const UP_COST = 1;
+
+/**
+ * dagre's graph of `graph`, laid out, with the edges in `up` given to it the other way.
+ * Nodes are NODE_W wide unless `width` says otherwise.
+ */
+function runDagre(
+  graph: TrafficGraph,
+  up: Set<string> = new Set(),
+  width: (id: string) => number = () => NODE_W
+) {
   const g = new dagre.graphlib.Graph({ compound: true, multigraph: true });
-  g.setGraph({ rankdir: 'TB', nodesep: 60, ranksep: ROW_GAP, marginx: 20, marginy: 20 });
+  g.setGraph({
+    rankdir: 'TB',
+    acyclicer: 'greedy',
+    nodesep: 60,
+    edgesep: 10,
+    ranksep: ROW_GAP,
+    marginx: MARGIN,
+    marginy: MARGIN,
+  });
   g.setDefaultEdgeLabel(() => ({}));
   for (const n of graph.nodes) {
-    g.setNode(n.id, { width: NODE_W, height: NODE_H });
+    g.setNode(n.id, { width: width(n.id), height: NODE_H });
     if (n.namespace) {
       if (!g.hasNode(groupId(n.namespace))) g.setNode(groupId(n.namespace), {});
       g.setParent(n.id, groupId(n.namespace));
     }
   }
-  for (const e of graph.edges) g.setEdge(e.source, e.target, {}, e.id);
+  for (const e of graph.edges)
+    if (up.has(e.id)) g.setEdge(e.target, e.source, {}, e.id);
+    else g.setEdge(e.source, e.target, {}, e.id);
   dagre.layout(g);
+  return g;
+}
+
+/**
+ * The edges to draw up the map, or none to change: on a map without loops, all flow
+ * down. dagre draws up as few edges as it can to break the loops, then puts nodes in
+ * rows: a node can end up below all its peers but one, its other edges long. From
+ * dagre's rows, each node is moved in turn to the row where its edges are shortest, an
+ * edge drawn up costing UP_COST rows more, until none moves; the edges then going up
+ * are the ones to draw up. dagre then ranks them with edges no longer in all than these
+ * rows give.
+ */
+function upEdges(graph: TrafficGraph, g: dagre.graphlib.Graph): Set<string> | undefined {
+  const tops = [...new Set(graph.nodes.map(n => g.node(n.id).y))].sort((a, b) => a - b);
+  const start = new Map(graph.nodes.map(n => [n.id, tops.indexOf(g.node(n.id).y)]));
+  const edges = graph.edges.filter(e => e.source !== e.target);
+  const of = new Map<string, typeof edges>();
+  for (const e of edges)
+    for (const n of [e.source, e.target]) {
+      if (!of.has(n)) of.set(n, []);
+      of.get(n)!.push(e);
+    }
+  if (edges.every(e => start.get(e.target)! > start.get(e.source)!)) return undefined;
+  const span = (row: Map<string, number>) =>
+    edges.reduce((sum, e) => sum + Math.abs(row.get(e.target)! - row.get(e.source)!), 0);
+  const row = new Map(start);
+  // dagre never puts the ends of an edge in one row.
+  const cost = (from: number, to: number) =>
+    to > from ? to - from : to < from ? from - to + UP_COST : Infinity;
+  const costAt = (id: string, r: number) =>
+    of.get(id)!.reduce((sum, e) => {
+      const [a, b] = [e.source, e.target].map(n => (n === id ? r : row.get(n)!));
+      return sum + cost(a, b);
+    }, 0);
+  for (let pass = 0, moved = true; moved && pass < 20; pass++) {
+    moved = false;
+    for (const [id, list] of of) {
+      const peers = list.map(e => row.get(e.source === id ? e.target : e.source)!);
+      let [best, least] = [row.get(id)!, costAt(id, row.get(id)!)];
+      for (let r = Math.min(...peers) - 1; r <= Math.max(...peers) + 1; r++) {
+        const c = costAt(id, r);
+        if (c < least) [best, least] = [r, c];
+      }
+      if (best !== row.get(id)) {
+        row.set(id, best);
+        moved = true;
+      }
+    }
+  }
+  if (span(row) >= span(start)) return undefined;
+  return new Set(edges.filter(e => row.get(e.target)! < row.get(e.source)!).map(e => e.id));
+}
+
+/**
+ * Packs dagre's layout from side to side, in place. dagre keeps a column free for each
+ * edge across every row it passes and spreads nodes to line those columns up, which
+ * can leave half of a wide map empty; the routes below only need room for the edges
+ * passing each gap. So each row keeps its order, of nodes and of the boxes over it,
+ * and each gap shrinks to its margins and a lane for each edge dagre passed through it,
+ * never wider than it was. A box keeps its width over all its rows. Packed to the left
+ * and to the right, each takes the middle of the two, so the map does not lean.
+ */
+function compactX(graph: TrafficGraph, g: dagre.graphlib.Graph) {
+  const ys = [...new Set(graph.nodes.map(n => g.node(n.id).y))].sort((a, b) => a - b);
+  const wide = (id: string) => g.node(id).width as number;
+  const left = (id: string) => g.node(id).x - wide(id) / 2;
+  // Each value placed: a node's left, a box's left and right.
+  const old = new Map<string, number>();
+  for (const n of graph.nodes) old.set(`n:${n.id}`, left(n.id));
+  const members = new Map<string, string[]>();
+  for (const n of graph.nodes)
+    if (n.namespace) {
+      const box = groupId(n.namespace);
+      if (!members.has(box)) members.set(box, []);
+      members.get(box)!.push(n.id);
+    }
+  const rowsOf = new Map<string, [number, number]>();
+  for (const [box, ids] of members) {
+    const d = g.node(box);
+    const lefts = ids.map(left);
+    old.set(`L:${box}`, Math.max(Math.min(...lefts) - BOX_PAD, d.x - d.width / 2));
+    old.set(
+      `R:${box}`,
+      Math.min(Math.max(...ids.map(id => left(id) + wide(id))) + BOX_PAD, d.x + d.width / 2)
+    );
+    const at = ids.map(id => g.node(id).y);
+    rowsOf.set(box, [Math.min(...at), Math.max(...at)]);
+  }
+  /** Something in a row: its left and right, each a value placed plus an offset. */
+  interface Item {
+    lo: string;
+    hi: string;
+    width: number;
+  }
+  const node = (id: string): Item => ({ lo: `n:${id}`, hi: `n:${id}`, width: wide(id) });
+  const box = (id: string): Item => ({ lo: `L:${id}`, hi: `R:${id}`, width: 0 });
+  const start = (i: Item) => old.get(i.lo)!;
+  const end = (i: Item) => old.get(i.hi)! + i.width;
+  // dagre's points of edges passing each row.
+  const passing = new Map<number, number[]>();
+  graph.edges.forEach(e => {
+    const points =
+      (
+        g.edge({ v: e.source, w: e.target, name: e.id }) ??
+        g.edge({ v: e.target, w: e.source, name: e.id })
+      )?.points ?? [];
+    for (const p of points)
+      if (ys.includes(p.y)) passing.set(p.y, [...(passing.get(p.y) ?? []), p.x]);
+  });
+  // b's value at least a's plus gap.
+  const after: { a: string; b: string; gap: number }[] = [];
+  const lanesIn = (y: number, lo: number, hi: number) =>
+    (passing.get(y) ?? []).filter(x => x > lo && x < hi).length;
+  // A lane more than its edges need, as the routes may take a gap dagre did not.
+  const line = (y: number, items: Item[]) => {
+    items.sort((i, j) => start(i) - start(j));
+    items.slice(1).forEach((b, k) => {
+      const a = items[k];
+      const lanes = lanesIn(y, end(a), start(b));
+      const gap = Math.min(2 * GAP_MARGIN + lanes * LANE, start(b) - end(a));
+      after.push({ a: a.hi, b: b.lo, gap: a.width + gap });
+    });
+  };
+  const rows = new Map<number, Item[]>();
+  for (const y of ys) {
+    const over = [...rowsOf].filter(([, [top, bottom]]) => top <= y && y <= bottom);
+    const top = [
+      ...over.map(([id]) => box(id)),
+      ...graph.nodes.filter(n => !n.namespace && g.node(n.id).y === y).map(n => node(n.id)),
+    ];
+    line(y, top);
+    const all = [...top];
+    for (const [id] of over) {
+      const inside = members
+        .get(id)!
+        .filter(m => g.node(m).y === y)
+        .map(node);
+      line(y, inside);
+      // Inside its sides, its padding and the lanes of edges dagre passed through it.
+      if (inside.length) {
+        const [first, last] = [inside[0], inside[inside.length - 1]];
+        const [l, r] = [old.get(`L:${id}`)!, old.get(`R:${id}`)!];
+        const pad = (lo: number, hi: number) =>
+          Math.max(BOX_PAD, Math.min(BOX_PAD + lanesIn(y, lo, hi) * LANE, hi - lo));
+        after.push({ a: `L:${id}`, b: first.lo, gap: pad(l, start(first)) });
+        after.push({ a: last.hi, b: `R:${id}`, gap: last.width + pad(end(last), r) });
+      }
+      all.push(...inside);
+    }
+    rows.set(y, all);
+  }
+  // Each value after those it keeps clear of; were they to go round, dagre's layout
+  // is kept as it is.
+  const from = new Map([...old.keys()].map(v => [v, [] as typeof after]));
+  const into = new Map([...old.keys()].map(v => [v, [] as typeof after]));
+  for (const c of after) {
+    from.get(c.a)!.push(c);
+    into.get(c.b)!.push(c);
+  }
+  const order: string[] = [];
+  const waits = new Map([...into].map(([v, list]) => [v, list.length]));
+  const ready = [...old.keys()].filter(v => !waits.get(v));
+  while (ready.length) {
+    const v = ready.pop()!;
+    order.push(v);
+    for (const { b } of from.get(v)!) {
+      waits.set(b, waits.get(b)! - 1);
+      if (!waits.get(b)) ready.push(b);
+    }
+  }
+  if (order.length < old.size) return;
+  const own = (v: string) => (v.startsWith('n:') ? wide(v.slice(2)) : 0);
+  // Each as far left as it goes, then as far right within the same width.
+  const toLeft = new Map(order.map(v => [v, 0]));
+  for (const v of order)
+    for (const { b, gap } of from.get(v)!)
+      toLeft.set(b, Math.max(toLeft.get(b)!, toLeft.get(v)! + gap));
+  const width = Math.max(...order.map(v => toLeft.get(v)! + own(v)));
+  const toRight = new Map(order.map(v => [v, width - own(v)]));
+  for (const v of [...order].reverse())
+    for (const { a, gap } of into.get(v)!)
+      toRight.set(a, Math.min(toRight.get(a)!, toRight.get(v)! - gap));
+  const now = new Map(order.map(v => [v, (toLeft.get(v)! + toRight.get(v)!) / 2]));
+  const shift = Math.min(...order.map(v => old.get(v)!));
+  for (const v of order) now.set(v, now.get(v)! + shift);
+
+  // Each row's x mapped as its items moved, straight between their sides.
+  const mapping = (y: number) => {
+    const marks = rows
+      .get(y)!
+      .flatMap(i => [
+        [start(i), now.get(i.lo)!],
+        [end(i), now.get(i.hi)! + i.width],
+      ])
+      .sort((p, q) => p[0] - q[0]);
+    return (x: number) => {
+      const k = marks.findIndex(([o]) => o >= x);
+      if (k < 0) return x + marks[marks.length - 1][1] - marks[marks.length - 1][0];
+      if (k === 0) return x + marks[0][1] - marks[0][0];
+      const [[o0, n0], [o1, n1]] = [marks[k - 1], marks[k]];
+      return o1 === o0 ? n1 : n0 + ((x - o0) * (n1 - n0)) / (o1 - o0);
+    };
+  };
+  const maps = new Map(ys.map(y => [y, mapping(y)]));
+  // Points between rows, which dagre puts midway, take the map of the row above.
+  const nearest = (y: number) =>
+    maps.get(ys.reduce((best, r) => (Math.abs(r - y) < Math.abs(best - y) ? r : best)))!;
+  for (const e of g.edges()) for (const p of g.edge(e).points ?? []) p.x = nearest(p.y)(p.x);
+  for (const n of graph.nodes) g.node(n.id).x = now.get(`n:${n.id}`)! + wide(n.id) / 2;
+  for (const id of members.keys()) {
+    const [l, r] = [now.get(`L:${id}`)!, now.get(`R:${id}`)!];
+    Object.assign(g.node(id), { x: (l + r) / 2, width: r - l });
+  }
+}
+
+/** Whether `edges`, between `ids`, go round in a loop somewhere. */
+function loops(ids: string[], edges: { source: string; target: string }[]) {
+  const waits = new Map(ids.map(id => [id, 0]));
+  const next = new Map(ids.map(id => [id, [] as string[]]));
+  for (const e of edges)
+    if (e.source !== e.target) {
+      waits.set(e.target, waits.get(e.target)! + 1);
+      next.get(e.source)!.push(e.target);
+    }
+  const ready = ids.filter(id => !waits.get(id));
+  let done = 0;
+  for (; ready.length; done++)
+    for (const w of next.get(ready.pop()!)!) {
+      waits.set(w, waits.get(w)! - 1);
+      if (!waits.get(w)) ready.push(w);
+    }
+  return done < ids.length;
+}
+
+/** dagre's layout of `graph`, its loops kept short and its rows packed. */
+function place(graph: TrafficGraph, width?: (id: string) => number) {
+  let g = runDagre(graph, undefined, width);
+  const up = upEdges(graph, g);
+  if (up) g = runDagre(graph, up, width);
+  compactX(graph, g);
+  return g;
+}
+
+/**
+ * A map with namespace boxes laid out as the namespace view is: each box laid out on
+ * its own, then the boxes, and the nodes in none, as nodes of their own size, with the
+ * edges between them. A box's rows line up with those of the boxes beside it, which
+ * start in the same row, and the row after the tallest of them starts the next boxes:
+ * edges between boxes pass between them, not through them. Returned as dagre's graph of
+ * the whole map would be, with the edges' points of the map of boxes. None for a map
+ * without boxes, or one whose edges flow down without a loop but go round one from box
+ * to box: drawn by box, some would go up.
+ */
+function nested(graph: TrafficGraph): { g: dagre.graphlib.Graph; rowGaps: number[] } | undefined {
+  type Node = TrafficGraph['nodes'][number];
+  const blockOf = (n: Node) => (n.namespace ? groupId(n.namespace) : n.id);
+  const blockById = new Map(graph.nodes.map(n => [n.id, blockOf(n)]));
+  const members = new Map<string, Node[]>();
+  for (const n of graph.nodes)
+    if (n.namespace) {
+      const box = groupId(n.namespace);
+      if (!members.has(box)) members.set(box, []);
+      members.get(box)!.push(n);
+    }
+  if (!members.size) return undefined;
+
+  // The map of boxes.
+  const blocks: TrafficGraph = {
+    ...graph,
+    nodes: [...new Map(graph.nodes.map(n => [blockOf(n), n]))].map(([id, n]) => ({
+      ...n,
+      id,
+      namespace: undefined,
+    })),
+    edges: graph.edges
+      .filter(e => blockById.get(e.source) !== blockById.get(e.target))
+      .map(e => ({ ...e, source: blockById.get(e.source)!, target: blockById.get(e.target)! })),
+  };
+  const ids = (of: TrafficGraph) => of.nodes.map(n => n.id);
+  if (!loops(ids(graph), graph.edges) && loops(ids(blocks), blocks.edges)) return undefined;
+
+  // Each box on its own. Stand-ins for the boxes its other edges come from, above, and
+  // go to, below, keep room for those edges between its workloads, as for its own.
+  const [IN, OUT] = [' in', ' out'];
+  const inner = new Map<
+    string,
+    { gi: dagre.graphlib.Graph; ys: number[]; x0: number; w: number }
+  >();
+  for (const [box, nodes] of members) {
+    const ids = new Set(nodes.map(n => n.id));
+    const across = graph.edges.filter(e => ids.has(e.source) !== ids.has(e.target));
+    const into = across.filter(e => ids.has(e.target));
+    const out = across.filter(e => ids.has(e.source));
+    const standIns = [...(into.length ? [IN] : []), ...(out.length ? [OUT] : [])];
+    const sub: TrafficGraph = {
+      ...graph,
+      nodes: [...nodes, ...standIns.map(id => ({ ...nodes[0], id }))].map(n => ({
+        ...n,
+        namespace: undefined,
+      })),
+      edges: [
+        ...graph.edges.filter(e => ids.has(e.source) && ids.has(e.target)),
+        ...into.map(e => ({ ...e, id: e.id + IN, source: IN })),
+        ...out.map(e => ({ ...e, id: e.id + OUT, target: OUT })),
+      ],
+    };
+    const gi = place(sub, id => (standIns.includes(id) ? 1 : NODE_W));
+    const lefts = nodes.map(n => gi.node(n.id).x - NODE_W / 2);
+    inner.set(box, {
+      gi,
+      ys: [...new Set(nodes.map(n => gi.node(n.id).y))].sort((a, b) => a - b),
+      x0: Math.min(...lefts),
+      w: Math.max(...lefts) - Math.min(...lefts) + NODE_W + 2 * BOX_PAD,
+    });
+  }
+
+  const gb = place(blocks, id => inner.get(id)?.w ?? NODE_W);
+  const ranks = [...new Set(blocks.nodes.map(b => gb.node(b.id).y))].sort((a, b) => a - b);
+  const rankOf = (id: string) => ranks.indexOf(gb.node(id).y);
+  const tall = ranks.map(() => 1);
+  for (const b of blocks.nodes)
+    tall[rankOf(b.id)] = Math.max(tall[rankOf(b.id)], inner.get(b.id)?.ys.length ?? 1);
+  const first = tall.map((_, r) => tall.slice(0, r).reduce((sum, h) => sum + h, 0));
+  // Between rows of boxes, room for the title and margin of the boxes too, so the
+  // edges between them have as much room as between rows in a box.
+  const rowGaps = tall.flatMap((h, r) =>
+    Array.from({ length: h }, (_, k) => (k === h - 1 && r < tall.length - 1 ? BOX_GAP : ROW_GAP))
+  );
+  const rowY = (row: number) =>
+    rowGaps.slice(0, row).reduce((sum, gap) => sum + gap + NODE_H, 0) + NODE_H / 2;
+
+  /**
+   * A point laid out among rows at `levels`, put in the rows `at` gives each: at a
+   * level, in each of its rows; between levels, as far between.
+   */
+  const among =
+    (levels: number[], at: (i: number) => number[]) =>
+    ({ x, y }: Point): Point[] => {
+      const i = levels.indexOf(y);
+      if (i >= 0) return at(i).map(y => ({ x, y }));
+      const last = (i: number) => at(i)[at(i).length - 1];
+      const k = levels.findIndex(t => t > y);
+      if (k === 0) return [{ x, y: at(0)[0] - (levels[0] - y) }];
+      if (k < 0) return [{ x, y: last(levels.length - 1) + y - levels[levels.length - 1] }];
+      const [above, below] = [last(k - 1), at(k)[0]];
+      return [
+        { x, y: above + ((y - levels[k - 1]) * (below - above)) / (levels[k] - levels[k - 1]) },
+      ];
+    };
+  const betweenBoxes = among(ranks, r =>
+    Array.from({ length: tall[r] }, (_, k) => rowY(first[r] + k))
+  );
+  /** A point of a box laid out on its own, where the box is. */
+  const inBox = (box: string) => {
+    const { ys, x0 } = inner.get(box)!;
+    const b = gb.node(box);
+    const shift = b.x - b.width / 2 + BOX_PAD - x0;
+    const rows = among(ys, k => [rowY(first[rankOf(box)] + k)]);
+    return (p: Point) => rows({ x: p.x + shift, y: p.y });
+  };
+
+  const g = new dagre.graphlib.Graph({ compound: true, multigraph: true });
+  g.setGraph({});
+  g.setDefaultEdgeLabel(() => ({}));
+  for (const n of graph.nodes) {
+    const box = n.namespace && groupId(n.namespace);
+    const [at] = box
+      ? inBox(box)(inner.get(box)!.gi.node(n.id))
+      : [{ x: gb.node(n.id).x, y: rowY(first[rankOf(n.id)]) }];
+    g.setNode(n.id, { ...at, width: NODE_W, height: NODE_H });
+  }
+  for (const [box, { ys }] of inner) {
+    const b = gb.node(box);
+    const top = first[rankOf(box)];
+    const y = (rowY(top) + rowY(top + ys.length - 1)) / 2;
+    g.setNode(box, { x: b.x, width: b.width, y, height: 0 });
+    for (const n of members.get(box)!) g.setParent(n.id, box);
+  }
+  /** dagre's points of an edge from `v` to `w`, in that order, and whether drawn up. */
+  const pointsOf = (of: dagre.graphlib.Graph, v: string, w: string, name: string) => {
+    const down = of.edge({ v, w, name });
+    const up = down ? undefined : of.edge({ v: w, w: v, name });
+    return { points: [...((down ?? up)?.points ?? [])], up: !!up };
+  };
+  /** The points of an edge's way out of or into a box, among its workloads. */
+  const inside = (box: string, v: string, w: string, name: string) => {
+    const { gi, ys } = inner.get(box)!;
+    const { points, up } = pointsOf(gi, v, w, name);
+    return up
+      ? []
+      : points.filter(p => p.y >= ys[0] && p.y <= ys[ys.length - 1]).flatMap(inBox(box));
+  };
+  // An edge in a box takes its points from the box laid out on its own. One between
+  // boxes takes them from the map of boxes, and drawn down, from its way out of its
+  // box and into the other too, past the workloads there.
+  for (const e of graph.edges) {
+    const [v, w] = [blockById.get(e.source)!, blockById.get(e.target)!];
+    if (e.source === e.target) {
+      g.setEdge(e.source, e.target, { points: [] }, e.id);
+      continue;
+    }
+    if (v === w) {
+      const { points, up } = pointsOf(inner.get(v)!.gi, e.source, e.target, e.id);
+      const [a, b] = up ? [e.target, e.source] : [e.source, e.target];
+      g.setEdge(a, b, { points: points.flatMap(inBox(v)) }, e.id);
+      continue;
+    }
+    const { points, up } = pointsOf(gb, v, w, e.id);
+    if (up) {
+      g.setEdge(e.target, e.source, { points: points.flatMap(betweenBoxes) }, e.id);
+      continue;
+    }
+    const ways = [
+      ...(inner.has(v) ? inside(v, e.source, OUT, e.id + OUT) : []),
+      ...points.slice(1, -1).flatMap(betweenBoxes),
+      ...(inner.has(w) ? inside(w, IN, e.target, e.id + IN) : []),
+    ];
+    g.setEdge(e.source, e.target, { points: ways }, e.id);
+  }
+  return { g, rowGaps };
+}
+
+export function layoutGraph(graph: TrafficGraph): Layout {
+  const laid = nested(graph);
+  const { g, rowGaps } = laid ?? { g: place(graph), rowGaps: [] };
+  // Which gap an edge takes in a row it passes: the one nearest the straight line
+  // between its ends, or, laid out box by box, nearest dagre's point there, as the boxes
+  // and the map of boxes keep room for the edges where dagre passed them; the straight
+  // line knows nothing of the boxes.
+  const cost = (line: number, dagre: number, gap: Span) =>
+    laid
+      ? distance(dagre, gap) + distance(line, gap) / 1000
+      : distance(line, gap) + distance(dagre, gap) / 1000;
 
   // dagre puts every node of a rank at the same y, so nodes stand in rows. With
   // namespace boxes it leaves room for their borders between rows, which can double
-  // the height; rows are moved back to ROW_GAP apart, keeping their order.
+  // the height; rows are moved back to ROW_GAP apart, keeping their order, or, laid
+  // out box by box, BOX_GAP between rows of boxes.
   const tops = [...new Set(graph.nodes.map(n => g.node(n.id).y - NODE_H / 2))].sort(
     (a, b) => a - b
   );
-  const rows = tops.map((_, i) => MARGIN + BOX_TITLE + i * (NODE_H + ROW_GAP));
+  const gapAfter = (i: number) => rowGaps[i] ?? ROW_GAP;
+  const rows = tops.map(() => MARGIN + BOX_TITLE);
+  for (let i = 1; i < rows.length; i++) rows[i] = rows[i - 1] + NODE_H + gapAfter(i - 1);
   const moveY = (y: number) => {
     const i = tops.findIndex((t, k) => y < (k + 1 < tops.length ? tops[k + 1] : Infinity));
     if (i < 0 || y < tops[0]) return rows[0] + y - tops[0];
     if (y <= tops[i] + NODE_H || i + 1 === tops.length) return rows[i] + y - tops[i];
     const span = tops[i + 1] - tops[i] - NODE_H;
-    return rows[i] + NODE_H + ((y - tops[i] - NODE_H) * ROW_GAP) / span;
+    return rows[i] + NODE_H + ((y - tops[i] - NODE_H) * gapAfter(i)) / span;
   };
 
   const nodes = new Map<string, Point>();
@@ -158,9 +622,8 @@ export function layoutGraph(graph: TrafficGraph): Layout {
     nodes.set(n.id, { x: x - NODE_W / 2, y: moveY(y - NODE_H / 2) });
   }
 
-  // A box hugs its workloads, cut at the sides to the box dagre made for the namespace.
-  // dagre's boxes never overlap, and moving the rows keeps their order, so these do
-  // not either.
+  // A box hugs its workloads, cut at the sides to the box laid out for the namespace.
+  // Those never overlap, and moving the rows keeps their order, so these do not either.
   const groups = new Map<string, Box>();
   for (const ns of new Set(graph.nodes.map(n => n.namespace).filter(Boolean) as string[])) {
     const members = graph.nodes.filter(n => n.namespace === ns).map(n => nodes.get(n.id)!);
@@ -220,7 +683,12 @@ export function layoutGraph(graph: TrafficGraph): Layout {
   const dagrePoints = new Map(
     graph.edges.map(e => [
       e.id,
-      (g.edge({ v: e.source, w: e.target, name: e.id })?.points ?? []).map(({ x, y }) => ({
+      (
+        (
+          g.edge({ v: e.source, w: e.target, name: e.id }) ??
+          g.edge({ v: e.target, w: e.source, name: e.id })
+        )?.points ?? []
+      ).map(({ x, y }) => ({
         x,
         y: moveY(y),
       })),
@@ -316,7 +784,7 @@ export function layoutGraph(graph: TrafficGraph): Layout {
       const passes = rows.filter(between).map(y => {
         const line = source.x + slope * (y + NODE_H / 2 - source.y);
         const dagre = dagreAt(e.id, y) ?? line;
-        const gap = pick(y, own, sides, g => distance(line, g) + distance(dagre, g) / 1000);
+        const gap = pick(y, own, sides, g => cost(line, dagre, g));
         return enter(e.id, y, gap, clamp(line, gap), dagre);
       });
       plans.set(e.id, { way: 'down', rows: passes, slope });
@@ -344,7 +812,7 @@ export function layoutGraph(graph: TrafficGraph): Layout {
       .map(y => {
         const line = a.want + slope * (y + NODE_H / 2 - s.y);
         const dagre = dagreAt(e.id, y) ?? line;
-        const gap = pick(y, own, sides, g => distance(line, g) + distance(dagre, g) / 1000);
+        const gap = pick(y, own, sides, g => cost(line, dagre, g));
         return enter(e.id, y, gap, clamp(line, gap), dagre);
       });
     plans.set(e.id, { way: 'up', from, rows: passes, to, slope });
@@ -664,7 +1132,7 @@ export function layoutGraph(graph: TrafficGraph): Layout {
       spots.reduce((best, p) => (cost(p) < cost(best) ? p : best));
     for (const n of new Set([e.source, e.target]))
       shown.set(n, [...(shown.get(n) ?? []), labelBox(label)]);
-    edges.set(e.id, { from: source, tip, via, arrow: end.arrow, ends: lean, label });
+    edges.set(e.id, { from: source, tip, via, arrow: end.arrow, ends: lean, base, label });
   }
   return { nodes, groups, edges };
 }
@@ -900,17 +1368,19 @@ export function arrowSize(arrow: number, width: number): { length: number; width
  * An edge as TrafficEdgeView draws it, `width` px wide: its line, its arrowhead and places
  * for its rate.
  */
-export function drawRoute({ from, tip, via, arrow, ends }: Route, width = EDGE_WIDTH[0]) {
+export function drawRoute({ from, tip, via, arrow, ends, base }: Route, width = EDGE_WIDTH[0]) {
   const down = tip.y > from.y ? 1 : -1;
   const lean = ends[1];
   const n = Math.hypot(1, lean);
   const d = { x: lean / n, y: down / n };
   const size = arrowSize(arrow, width);
-  // The line stops a pixel inside the arrowhead, so it neither blunts the tip nor shows a
-  // gap.
+  // The curve the layout worked out, then straight on until a pixel inside the
+  // arrowhead, so the line neither blunts the tip nor shows a gap.
   const stop = size.length - 1;
-  const base = { x: tip.x - d.x * stop, y: tip.y - d.y * stop };
-  const { path, spots } = edgePath(from, base, via, ends);
+  const end = { x: tip.x - d.x * stop, y: tip.y - d.y * stop };
+  const curve = edgePath(from, base, via, ends);
+  const path = `${curve.path} L ${f(end.x)},${f(end.y)}`;
+  const { spots } = curve;
   // The arrowhead points the way the line comes in.
   const back = { x: tip.x - d.x * size.length, y: tip.y - d.y * size.length };
   const side = { x: (-d.y * size.width) / 2, y: (d.x * size.width) / 2 };

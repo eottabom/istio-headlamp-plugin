@@ -13,6 +13,7 @@ import {
 } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import {
   Alert,
+  Autocomplete,
   Box,
   Breadcrumbs,
   Button,
@@ -22,6 +23,7 @@ import {
   Link,
   Menu,
   MenuItem,
+  TextField,
   Tooltip,
   Typography,
 } from '@mui/material';
@@ -36,6 +38,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  useStoreApi,
   useUpdateNodeInternals,
 } from '@xyflow/react';
 import reactFlowCss from '@xyflow/react/dist/base.css?inline';
@@ -61,12 +64,14 @@ import {
   edgeFlows,
   edgeFocus,
   EdgeKind,
+  focusGraph,
   FOLD_OVER,
   GraphView,
   GroupBy,
   historyTarget,
   levelOf,
   MIN_SHARE,
+  Near,
   neighbourhood,
   NodeTotals,
   nodeTotals,
@@ -74,6 +79,8 @@ import {
   openedNamespace,
   structureKey,
   TrafficGraph,
+  TrafficNode,
+  walkTo,
 } from '../lib/trafficGraph';
 import { edgeWidth, groupId, Layout, layoutGraph, NODE_H, NODE_W } from '../lib/trafficLayout';
 import {
@@ -110,6 +117,14 @@ import { useTrafficHistory } from './useTrafficHistory';
 
 const nodeTypes = { traffic: TrafficNodeView, group: NamespaceGroup };
 const edgeTypes = { traffic: TrafficEdgeView };
+/** Over this many edges, the map draws them faint until a node is hovered or selected. */
+const BUSY_EDGES = 40;
+/** The least zoom of the map, as Headlamp's Map has. */
+const MIN_ZOOM = 0.1;
+/** The most time between the clicks of a double-click, in ms. */
+const DOUBLE_CLICK = 400;
+/** Nodes a double-click opens: a namespace, and a fold of peers. */
+const OPENS = new Set(['namespace', 'fold']);
 /** The height of each map when several clusters are selected. */
 const MULTI_HEIGHT = '80vh';
 const GROUP_BY: [GroupBy, string][] = [
@@ -157,8 +172,14 @@ const ChipGroup = styled(Box)({
   '.MuiChip-root:last-of-type': { borderRadius: '0 16px 16px 0' },
 });
 
-function ChipToggle(props: { label: string; active: boolean; onClick: () => void }) {
-  return (
+function ChipToggle(props: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+  /** What it does, when the label does not say. */
+  hint?: string;
+}) {
+  const chip = (
     <Chip
       label={props.label}
       color={props.active ? 'primary' : undefined}
@@ -167,6 +188,13 @@ function ChipToggle(props: { label: string; active: boolean; onClick: () => void
       onClick={props.onClick}
       sx={{ lineHeight: '2' }}
     />
+  );
+  return props.hint ? (
+    <Tooltip title={props.hint} describeChild>
+      {chip}
+    </Tooltip>
+  ) : (
+    chip
   );
 }
 
@@ -333,27 +361,35 @@ function useSelectedNamespaces(): [string[], (namespaces: string[]) => void] {
   return [list, set];
 }
 
-/** The layout is kept while only rates change, so nodes do not jump on a refresh. */
-function useStableLayout(graph: TrafficGraph): Layout {
-  const cached = useRef<{ key: string; layout: Layout } | null>(null);
-  const key = structureKey(graph);
-  if (cached.current?.key !== key) cached.current = { key, layout: layoutGraph(graph) };
-  return cached.current.layout;
+interface Laid {
+  key: string;
+  layout: Layout;
+}
+
+/**
+ * The layout of `drawn`, kept while only rates change, so nodes do not jump on a
+ * refresh. That of the whole map is kept apart from that of a part of it: leaving
+ * Selection only goes back to the whole map without laying it out again.
+ */
+function useStableLayout(drawn: TrafficGraph, whole: TrafficGraph): Laid {
+  const cached = useRef<{ whole?: Laid; part?: Laid }>({});
+  const key = structureKey(drawn);
+  const slot = drawn === whole ? 'whole' : 'part';
+  if (cached.current[slot]?.key !== key) cached.current[slot] = { key, layout: layoutGraph(drawn) };
+  return cached.current[slot]!;
 }
 
 /** Graph and layout -> React Flow nodes and edges: boxes below, then edges, then nodes. */
 function toFlow(
   graph: TrafficGraph,
   layout: Layout,
+  near: Near | null,
   selected: string | null,
-  selectedEdge: string | null,
   workloads: Workloads,
   theme: any,
-  totals: Map<string, NodeTotals>
+  totals: Map<string, NodeTotals>,
+  maxRate: number
 ): { nodes: Node[]; edges: Edge[] } {
-  const near = edgeFocus(graph, selectedEdge) ?? neighbourhood(graph, selected);
-  // Widths are against the busiest edge drawn, whatever is selected.
-  const maxRate = graph.edges.reduce((max, e) => Math.max(max, e.rate), 0);
   const nodes: Node[] = [...layout.groups].map(([id, b]) => ({
     id,
     type: 'group',
@@ -391,7 +427,7 @@ function toFlow(
       route: layout.edges.get(e.id),
       look: edgeStyle(e.kind, theme, width),
       width,
-      faded: !!near && !near.edges.has(e.id),
+      faded: near ? !near.edges.has(e.id) : graph.edges.length > BUSY_EDGES,
       showRate: !!near?.edges.has(e.id),
     };
     return {
@@ -406,6 +442,27 @@ function toFlow(
     };
   });
   return { nodes, edges };
+}
+
+/**
+ * How much of the canvas a side panel covers from the right: Headlamp draws a panel
+ * snapped to the right over the page. One over all of the canvas is left out.
+ */
+function coveredRight(box: HTMLElement | null): number {
+  if (!box) return 0;
+  const c = box.getBoundingClientRect();
+  let covered = 0;
+  for (const p of document.querySelectorAll('[role="complementary"] > *')) {
+    const r = p.getBoundingClientRect();
+    const beside = r.top < c.bottom && r.bottom > c.top && r.left > c.left + c.width / 4;
+    if (beside && r.left < c.right) covered = Math.max(covered, c.right - r.left);
+  }
+  return covered;
+}
+
+/** A node as Find lists it: a workload with its namespace, as it is named elsewhere. */
+function nodeLabel(n: TrafficNode): string {
+  return n.kind === 'workload' && n.namespace ? `${n.namespace}/${n.name}` : n.name;
 }
 
 function Centered({ children }: { children: ReactNode }) {
@@ -582,6 +639,7 @@ function TrafficCanvas(props: {
   const { shown, groupBy, fold, hideSmall, rateWindow } = settings;
   const theme = useTheme();
   const flow = useReactFlow();
+  const store = useStoreApi();
   const updateNodeInternals = useUpdateNodeInternals();
   const prom = usePrometheus(cluster);
   const [namespaces, setNamespaces] = useSelectedNamespaces();
@@ -589,6 +647,13 @@ function TrafficCanvas(props: {
   const [unfolded, setUnfolded] = useState(new Set<string>());
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
+  // The nodes walked to with Selection only, each a peer of the one before.
+  const [trail, setTrail] = useState<string[]>([]);
+  const [hovered, setHovered] = useState<string | null>(null);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout>>();
+  // Draw only the selection and its peers, laid out on their own; next to Find, as a
+  // panel snapped to the right covers the end of the toolbar.
+  const [focusOnly, setFocusOnly] = useState(false);
   /*
    * Double-clicks are told from clicks by hand: the first click selects the node and
    * fades the others, and React Flow then loses the native double-click.
@@ -625,9 +690,13 @@ function TrafficCanvas(props: {
   const loading = traffic.status === 'loading';
   useEffect(() => onStatus(cluster, { ready, loading }), [ready, loading]);
 
+  // A node gone from under a still mouse is never left: its hover goes with the map.
   useEffect(() => {
     setSelected(null);
     setSelectedEdge(null);
+    setTrail([]);
+    clearTimeout(hoverTimer.current);
+    setHovered(null);
     setUnfolded(new Set());
   }, [namespaces.join(',')]);
 
@@ -636,15 +705,33 @@ function TrafficCanvas(props: {
     [objectsByNs, namespaces]
   );
   const graph = useMemo(() => buildGraph(traffic.flows, view), [traffic.flows, view]);
-  const layout = useStableLayout(graph);
+  /*
+   * What the selection, or else the node under the mouse, brings forward: found on the
+   * whole map, so that a peer drawn with Selection only still knows its own peers.
+   */
+  const near = useMemo(
+    () => edgeFocus(graph, selectedEdge) ?? neighbourhood(graph, selected),
+    [graph, selected, selectedEdge]
+  );
+  const hoverNear = useMemo(
+    () => (near || !graph.nodes.some(n => n.id === hovered) ? null : neighbourhood(graph, hovered)),
+    [graph, near, hovered]
+  );
+  const drawn = useMemo(
+    () => (focusOnly ? focusGraph(graph, near) : graph),
+    [graph, focusOnly, near]
+  );
+  const { key, layout } = useStableLayout(drawn, graph);
+  // Widths are against the busiest edge of the whole map, whatever is drawn.
+  const maxRate = useMemo(() => graph.edges.reduce((max, e) => Math.max(max, e.rate), 0), [graph]);
   // What each card shows, counted as its panel counts it.
   const totals = useMemo(
     () => nodeTotals(traffic.flows, view, graph.nodes),
     [traffic.flows, view, graph.nodes]
   );
   const { nodes, edges } = useMemo(
-    () => toFlow(graph, layout, selected, selectedEdge, workloads, theme, totals),
-    [graph, layout, selected, selectedEdge, workloads, theme, totals]
+    () => toFlow(drawn, layout, near ?? hoverNear, selected, workloads, theme, totals, maxRate),
+    [drawn, layout, near, hoverNear, selected, workloads, theme, totals, maxRate]
   );
   // A namespace box clicked stands for the namespace.
   const selectedNode =
@@ -667,7 +754,23 @@ function TrafficCanvas(props: {
   const select = (id: string | null) => {
     setSelected(id);
     setSelectedEdge(null);
+    setTrail(t => (!id ? [] : focusOnly ? walkTo(t, id, graph) : [id]));
   };
+  const selectEdge = (id: string) => {
+    setSelected(null);
+    setSelectedEdge(id);
+    setTrail([]);
+  };
+  // A selection folded, grouped or filtered away is dropped, not brought back later.
+  useEffect(() => {
+    if ((selected || selectedEdge) && !near) select(null);
+  }, [near]);
+  // Hovering waits a moment, so that crossing the map does not flash every node met.
+  const hover = (id: string | null) => {
+    clearTimeout(hoverTimer.current);
+    hoverTimer.current = setTimeout(() => setHovered(id), 80);
+  };
+  useEffect(() => () => clearTimeout(hoverTimer.current), []);
   const unfold = (id: string) => {
     select(null);
     setUnfolded(prev => new Set(prev).add(id));
@@ -737,18 +840,111 @@ function TrafficCanvas(props: {
   );
 
   /*
-   * Fit the view when the drawing changes, not when only the rates do. The nodes are
-   * measured again first: React Flow draws an edge once it has measured both its ends,
-   * and when two maps load together it sometimes misses that first measure for good.
+   * The one place the view is fitted: to the selection and its peers when there is one,
+   * else to the whole drawing when it changes, not when only the rates do. Leaving
+   * Selection only keeps the place of the last selection. The nodes are measured again
+   * first: React Flow draws an edge once it has measured both its ends, and when two
+   * maps load together it sometimes misses that first measure for good.
    */
-  const key = structureKey(graph);
+  const fitted = useRef<{ key: string; near: Near | null }>({ key: '', near: null });
+  // Bumped when the canvas narrows or widens just after a selection, as its panel opens.
+  const [resized, setResized] = useState(0);
   useEffect(() => {
+    // A node a double-click opens stays under the pointer while a second click may come.
+    const click = lastClick.current;
+    const opens =
+      click?.id === selected && OPENS.has(graph.nodes.find(n => n.id === selected)?.kind ?? '');
+    const wait = opens ? DOUBLE_CLICK - (Date.now() - click!.at) : 0;
     const t = setTimeout(() => {
       updateNodeInternals(nodes.map(n => n.id));
-      flow.fitView({ padding: 0.1, duration: 150 });
-    }, 50);
+      const before = fitted.current;
+      fitted.current = { key, near };
+      // Clear of the breadcrumbs and Find above, and of a panel drawn over the right.
+      const inset = () => ({
+        top: 96,
+        left: 24,
+        bottom: 24,
+        right: coveredRight(canvasBox.current) + 24,
+      });
+      const padding = () => {
+        const i = inset();
+        return {
+          top: `${i.top}px`,
+          left: `${i.left}px`,
+          bottom: `${i.bottom}px`,
+          right: `${i.right}px`,
+        } as const;
+      };
+      /*
+       * A selection wider than the zoom floor lets in, such as a workload calling a
+       * hundred of its own namespace, which are never folded, takes the floor down with
+       * it until the next fit of the whole map.
+       */
+      const show = (on: Near) => {
+        const ids = [...on.nodes];
+        const bounds = flow.getNodesBounds(ids);
+        const box = canvasBox.current?.getBoundingClientRect();
+        const i = inset();
+        const needed =
+          box && bounds.width && bounds.height
+            ? Math.min(
+                (box.width - i.left - i.right) / bounds.width,
+                (box.height - i.top - i.bottom) / bounds.height
+              )
+            : MIN_ZOOM;
+        const floor = Math.min(MIN_ZOOM, Math.max(needed, 0.001));
+        store.getState().setMinZoom(floor);
+        flow.fitView({
+          nodes: ids.map(id => ({ id })),
+          padding: padding(),
+          minZoom: floor,
+          maxZoom: 1,
+          duration: 200,
+        });
+      };
+      const whole = () => {
+        store.getState().setMinZoom(MIN_ZOOM);
+        flow.fitView({ padding: padding(), duration: 150 });
+      };
+      // What is left of the last selection on the map now drawn, if anything.
+      const kept = (on: Near | null) => {
+        const ids = [...(on?.nodes ?? [])].filter(id => drawn.nodes.some(n => n.id === id));
+        return ids.length ? { nodes: new Set(ids), edges: new Set<string>() } : null;
+      };
+      if (near) show(near);
+      else if (key === before.key) return;
+      else if (focusOnly && kept(before.near)) show(kept(before.near)!);
+      else whole();
+    }, Math.max(50, wait));
     return () => clearTimeout(t);
-  }, [key]);
+  }, [key, selected, selectedEdge, resized]);
+  const canvasBox = useRef<HTMLDivElement>(null);
+  const selectedAt = useRef(0);
+  useEffect(() => {
+    selectedAt.current = Date.now();
+  }, [selected, selectedEdge]);
+  useEffect(() => {
+    const box = canvasBox.current;
+    if (!box) return;
+    // It calls back once on observing, and many times while a panel slides in.
+    let first = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const observer = new ResizeObserver(() => {
+      if (first) {
+        first = false;
+        return;
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (Date.now() - selectedAt.current < 1500) setResized(n => n + 1);
+      }, 100);
+    });
+    observer.observe(box);
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+    };
+  }, [prom.state === 'ok']);
 
   if (prom.state !== 'ok') {
     return <PrometheusStatus prom={prom} />;
@@ -779,7 +975,7 @@ function TrafficCanvas(props: {
           onChange={(n, o) => setObjectsByNs(prev => ({ ...prev, [n]: o }))}
         />
       ))}
-      <Box sx={{ flexGrow: 1, position: 'relative' }}>
+      <Box ref={canvasBox} sx={{ flexGrow: 1, position: 'relative' }}>
         <ReactFlow
           nodes={nodes}
           edges={edges}
@@ -788,7 +984,7 @@ function TrafficCanvas(props: {
           nodesDraggable={false}
           nodesConnectable={false}
           nodesFocusable={false}
-          minZoom={0.1}
+          minZoom={MIN_ZOOM}
           maxZoom={2}
           zoomOnDoubleClick={false}
           onNodeClick={(_e, n) => {
@@ -798,18 +994,18 @@ function TrafficCanvas(props: {
             }
             if (n.type !== 'traffic') return;
             const now = Date.now();
-            const double = lastClick.current?.id === n.id && now - lastClick.current.at < 400;
+            const double =
+              lastClick.current?.id === n.id && now - lastClick.current.at < DOUBLE_CLICK;
             lastClick.current = { id: n.id, at: now };
             const { node } = n.data as NodeData;
             if (double && node.kind === 'namespace') setNamespaces([node.id]);
             else if (double && node.kind === 'fold') unfold(node.id);
             else select(n.id);
           }}
-          onEdgeClick={(_e, e) => {
-            setSelected(null);
-            setSelectedEdge(e.id);
-          }}
+          onEdgeClick={(_e, e) => selectEdge(e.id)}
           onPaneClick={() => select(null)}
+          onNodeMouseEnter={(_e, n) => n.type === 'traffic' && hover(n.id)}
+          onNodeMouseLeave={(_e, n) => n.type === 'traffic' && hover(null)}
           proOptions={{ hideAttribution: true }}
         >
           <Background variant={BackgroundVariant.Dots} color={theme.palette.divider} size={2} />
@@ -833,8 +1029,42 @@ function TrafficCanvas(props: {
                 ) : (
                   <Typography>{nsText}</Typography>
                 ))}
-              {selectedName && <Typography>{selectedName}</Typography>}
+              {focusOnly && trail.length > 1
+                ? trail.map((id, i) =>
+                    i < trail.length - 1 ? (
+                      <Link key={id} component="button" onClick={() => select(id)}>
+                        {nameOf(id)}
+                      </Link>
+                    ) : (
+                      <Typography key={id}>{nameOf(id)}</Typography>
+                    )
+                  )
+                : selectedName && <Typography>{selectedName}</Typography>}
             </Breadcrumbs>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 1 }}>
+              <Autocomplete
+                size="small"
+                options={graph.nodes.filter(n => n.kind !== 'fold')}
+                getOptionLabel={nodeLabel}
+                value={null}
+                onChange={(_e, n) => n && select(n.id)}
+                blurOnSelect
+                sx={{ width: 240, bgcolor: 'background.paper' }}
+                renderInput={params => (
+                  <TextField
+                    {...params}
+                    placeholder="Find a node"
+                    inputProps={{ ...params.inputProps, 'aria-label': 'Find a node' }}
+                  />
+                )}
+              />
+              <ChipToggle
+                label="Selection only"
+                active={focusOnly}
+                onClick={() => setFocusOnly(v => !v)}
+                hint="Draw only the selected node or edge and its peers; click a peer to go on"
+              />
+            </Box>
           </Panel>
           <Panel position="top-right">
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>

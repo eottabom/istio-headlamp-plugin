@@ -68,6 +68,16 @@ function sample(path: string) {
   return out;
 }
 
+/** Distance from `p` to the segment from `a` to `b`. */
+function toSegment(p: Point, a: Point, b: Point) {
+  const [dx, dy] = [b.x - a.x, b.y - a.y];
+  const t = Math.max(
+    0,
+    Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1))
+  );
+  return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+}
+
 const inNode = (p: { x: number; y: number }, nodes: { x: number; y: number }[]) =>
   nodes.some(
     n => p.x > n.x + 1 && p.x < n.x + NODE_W - 1 && p.y > n.y + 1 && p.y < n.y + NODE_H - 1
@@ -87,6 +97,19 @@ function randomGraphs(runs: number, first = 7) {
     );
     return buildGraph(flows, inside(...ns.slice(0, 1 + Math.floor(rnd() * ns.length))));
   });
+}
+
+/** 25 namespaces in a ring, each calling the next and one six on. */
+function ringOfBoxes() {
+  const at = (i: number, w: string) => `n${i % 25}/${w}`;
+  return buildGraph(
+    Array.from({ length: 25 }, (_, i) => [
+      flow(at(i, 'a'), at(i, 'b')),
+      flow(at(i, 'a'), at(i + 1, 'a')),
+      flow(at(i, 'b'), at(i + 6, 'a')),
+    ]).flat(),
+    inside(...Array.from({ length: 25 }, (_, i) => `n${i}`))
+  );
 }
 
 describe('namespace boxes', () => {
@@ -133,6 +156,65 @@ describe('rows', () => {
     const ys = ['a/x', 'b/y', 'c/z'].map(id => nodes.get(id)!.y);
     expect(ys[1] - ys[0]).toBeLessThanOrEqual(NODE_H + 200);
     expect(ys[2] - ys[1]).toBeLessThanOrEqual(NODE_H + 200);
+  });
+
+  const rowsOf = (g: ReturnType<typeof buildGraph>) => {
+    const { nodes } = layoutGraph(g);
+    const ys = [...new Set([...nodes.values()].map(p => p.y))].sort((a, b) => a - b);
+    return (id: string) => ys.indexOf(nodes.get(id)!.y);
+  };
+
+  // dagre drew up as few edges as it could, leaving a node below all its peers but one
+  // and its other edges across most of the map.
+  it('keep the edges of a map with loops short', () => {
+    const w = (i: number) => `r/w${i % 50}`;
+    const g = buildGraph(
+      Array.from({ length: 50 }, (_, i) => [flow(w(i), w(i + 1)), flow(w(i), w(i + 7))]).flat(),
+      inside('r')
+    );
+    const row = rowsOf(g);
+    const spans = g.edges.map(e => Math.abs(row(e.target) - row(e.source)));
+    expect(Math.max(...spans)).toBeLessThanOrEqual(3);
+  });
+
+  // dagre kept a column for each long edge in every row it passed, leaving half of a
+  // wide map empty.
+  it('pack a wide map from side to side, boxes kept apart', () => {
+    const g = ringOfBoxes();
+    const { nodes, groups } = layoutGraph(g);
+    const ps = [...nodes.values()];
+    const width = Math.max(...ps.map(p => p.x)) - Math.min(...ps.map(p => p.x)) + NODE_W;
+    const widest = Math.max(
+      ...[...new Set(ps.map(p => p.y))].map(y => ps.filter(p => p.y === y).length)
+    );
+    expect((widest * NODE_W) / width).toBeGreaterThan(0.6);
+    const boxes = [...groups.entries()];
+    boxes.forEach(([, a], i) =>
+      boxes.slice(i + 1).forEach(([, b]) => expect(overlap(a, b)).toBe(false))
+    );
+    for (const n of g.nodes)
+      for (const [id, b] of boxes)
+        if (groupId(n.namespace!) !== id)
+          expect(overlap({ ...nodes.get(n.id)!, w: NODE_W, h: NODE_H }, b)).toBe(false);
+  });
+
+  it('draw every edge down on a map without loops', () => {
+    let seed = 3;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    for (let run = 0; run < 20; run++) {
+      const flows = Array.from({ length: 30 }, () => {
+        const [a, b] = [rnd(), rnd()].map(x => Math.floor(x * 12));
+        return a === b
+          ? null
+          : flow(
+              `n${Math.min(a, b) % 3}/w${Math.min(a, b)}`,
+              `n${Math.max(a, b) % 3}/w${Math.max(a, b)}`
+            );
+      }).filter((f): f is Flow => !!f);
+      const g = buildGraph(flows, inside('n0', 'n1', 'n2'));
+      const row = rowsOf(g);
+      for (const e of g.edges) expect(row(e.target)).toBeGreaterThan(row(e.source));
+    }
   });
 });
 
@@ -241,6 +323,50 @@ describe('edge routes', () => {
       }
     }
     expect(hits).toEqual([]);
+  });
+
+  // Laid out a workload at a time, boxes stood side by side over the same rows, with
+  // no way between them for the edges between boxes further apart.
+  it('pass between the boxes of a map of many namespaces, not through them', () => {
+    const g = ringOfBoxes();
+    const layout = layoutGraph(g);
+    const box = (id: string) => groupId(g.nodes.find(n => n.id === id)!.namespace!);
+    const hits = g.edges.flatMap(e => {
+      const pts = sample(drawn(layout, e));
+      return [...layout.groups]
+        .filter(
+          ([id, b]) =>
+            id !== box(e.source) &&
+            id !== box(e.target) &&
+            pts.some(
+              p => p.x > b.x + 1 && p.x < b.x + b.w - 1 && p.y > b.y + 1 && p.y < b.y + b.h - 1
+            )
+        )
+        .map(([id]) => `${e.id} ${id}`);
+    });
+    expect(hits).toEqual([]);
+  });
+
+  // A box laid out on its own packed its workloads as close as its own edges let it,
+  // and an edge to another box squeezed past them.
+  it('keep room beside the workloads of a box for its edges to other boxes', () => {
+    const g = buildGraph(
+      [
+        flow('a/x', 'a/p'),
+        flow('a/x', 'a/q'),
+        flow('a/x', 'b/y'),
+        flow('a/x', 'b/z'),
+        flow('a/p', 'b/y'),
+      ],
+      inside('a', 'b')
+    );
+    const layout = layoutGraph(g);
+    for (const e of g.edges)
+      for (const p of sample(drawn(layout, e)))
+        for (const [id, n] of layout.nodes)
+          if (id !== e.source && id !== e.target && p.y > n.y && p.y < n.y + NODE_H)
+            // The margin kept beside a node, give or take the sampling.
+            expect(Math.max(n.x - p.x, p.x - n.x - NODE_W)).toBeGreaterThan(19);
   });
 
   // Lanes pushed past the side of a gap were clamped back onto each other.
@@ -437,7 +563,23 @@ describe('edge routes', () => {
       const pts = sample(drawRoute(r).path);
       pts.slice(1).forEach((p, i) => expect(p.y).toBeLessThanOrEqual(pts[i].y + 0.01));
     }
-    expect(back).toBe(2);
+    // As few as can be: drawing x -> y back breaks both loops.
+    expect(back).toBe(1);
+  });
+
+  // The line drawn is the line the layout kept clear of nodes and boxes: its curve ends
+  // at the route's base, then runs straight into the arrowhead.
+  it('draw the curve the layout checked, on random graphs', () => {
+    for (const g of randomGraphs(30)) {
+      const layout = layoutGraph(g);
+      for (const e of g.edges) {
+        const r = layout.edges.get(e.id)!;
+        const cmds = [...drawRoute(r).path.matchAll(/[MLC][^MLC]*/g)].map(m => m[0]);
+        const end = cmds[cmds.length - 2].trim().split(/[ ,]+/).slice(-2).map(Number);
+        expect(end[0]).toBeCloseTo(r.base.x, 0);
+        expect(end[1]).toBeCloseTo(r.base.y, 0);
+      }
+    }
   });
 
   // The arrowhead and the rate are worked out apart from the line: they must stay on it.
@@ -451,8 +593,9 @@ describe('edge routes', () => {
           x: Number(m[1]),
           y: Number(m[2]),
         }));
-        expect(corners[1].x).toBeCloseTo(r.tip.x, 1);
-        expect(corners[1].y).toBeCloseTo(r.tip.y, 1);
+        // Within the rounding of the path, to a tenth of a px.
+        expect(Math.abs(corners[1].x - r.tip.x)).toBeLessThanOrEqual(0.05 + 1e-9);
+        expect(Math.abs(corners[1].y - r.tip.y)).toBeLessThanOrEqual(0.05 + 1e-9);
         // Its back is behind the tip, the way the edge goes, and square to it.
         const back = { x: (corners[0].x + corners[2].x) / 2, y: (corners[0].y + corners[2].y) / 2 };
         expect(Math.sign(r.tip.y - back.y)).toBe(r.tip.y > r.from.y ? 1 : -1);
@@ -462,9 +605,9 @@ describe('edge routes', () => {
           (along.x * across.x + along.y * across.y) /
           (Math.hypot(along.x, along.y) * Math.hypot(across.x, across.y));
         expect(Math.abs(cos)).toBeLessThan(0.05);
-        const near = Math.min(
-          ...sample(path).map(p => Math.hypot(p.x - r.label.x, p.y - r.label.y))
-        );
+        // To the line between the points sampled, which are a few px apart.
+        const pts = sample(path);
+        const near = Math.min(...pts.slice(1).map((p, i) => toSegment(r.label, pts[i], p)));
         expect(near).toBeLessThan(2);
       }
     }
@@ -499,7 +642,8 @@ describe('edge routes', () => {
           })
         );
     }
-    expect(straight).toBeGreaterThan(20);
+    // Enough to tell: packed from side to side, fewer edges line up across rows.
+    expect(straight).toBeGreaterThan(8);
   });
 
   // Drawn from the head itself: its tip, then its back corners.

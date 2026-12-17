@@ -302,6 +302,36 @@ export function edgeFocus(g: TrafficGraph, edgeId: string | null) {
   return { nodes: new Set([e.source, e.target]), edges: new Set([e.id]) };
 }
 
+/** What a selection or a hover brings forward: some nodes and edges. */
+export interface Near {
+  nodes: Set<string>;
+  edges: Set<string>;
+}
+
+/**
+ * The map drawn with only what is near the selection, to be laid out again on its own.
+ * What was hidden is still counted against the whole map.
+ */
+export function focusGraph(g: TrafficGraph, near: Near | null): TrafficGraph {
+  if (!near) return g;
+  return {
+    nodes: g.nodes.filter(n => near.nodes.has(n.id)),
+    edges: g.edges.filter(e => near.edges.has(e.id)),
+    hidden: g.hidden,
+  };
+}
+
+/**
+ * The nodes walked to, each a peer of the one before, ending with `id`: a step back
+ * along the trail cuts it there, and a node off it starts a new one.
+ */
+export function walkTo(trail: string[], id: string, g: TrafficGraph): string[] {
+  const at = trail.indexOf(id);
+  if (at >= 0) return trail.slice(0, at + 1);
+  const last = trail[trail.length - 1];
+  return last && neighbourhood(g, last)?.nodes.has(id) ? [...trail, id] : [id];
+}
+
 /**
  * The node a peer of the panel is drawn as: itself, or the fold node that holds it on
  * the side of `from`. Null when it is not on the map (hidden, or filtered out).

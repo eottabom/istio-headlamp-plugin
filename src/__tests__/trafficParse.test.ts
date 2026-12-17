@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clusterIdFromResult,
   flowsFromResult,
   formatRate,
   historyFromResult,
   isOutside,
+  mapOfRemote,
   OUTSIDE_IN,
   OUTSIDE_OUT,
   remoteId,
@@ -323,5 +325,49 @@ describe('withNow', () => {
 
   it('adds nothing for rates read before the last step', () => {
     expect(withNow(points, 1_200_000, { mtls: 7, 'no-mtls': 1, unknown: 2 })).toBe(points);
+  });
+});
+
+describe('clusterIdFromResult', () => {
+  const src = (c?: string) => ({ metric: c === undefined ? {} : { source_cluster: c } });
+  const dst = (c?: string) => ({ metric: c === undefined ? {} : { destination_cluster: c } });
+
+  it('names the one cluster both reports agree on', () => {
+    expect(clusterIdFromResult([src('east'), dst('east')])).toBe('east');
+    expect(clusterIdFromResult([dst('east')])).toBe('east');
+  });
+
+  it('names none for clusters that disagree, as from a Prometheus shared by clusters', () => {
+    expect(clusterIdFromResult([src('east'), dst('west')])).toBeNull();
+  });
+
+  it('leaves out unknown and missing labels', () => {
+    expect(clusterIdFromResult([src('unknown'), src(), dst('east')])).toBe('east');
+    expect(clusterIdFromResult([src('unknown'), dst('')])).toBeNull();
+    expect(clusterIdFromResult([])).toBeNull();
+    expect(clusterIdFromResult(undefined)).toBeNull();
+  });
+});
+
+describe('mapOfRemote', () => {
+  const ids = { a: 'Kubernetes', b: 'east', c: null };
+
+  it("leads a remote peer to the one cluster with that ID, not the map's own", () => {
+    expect(mapOfRemote(remoteId('east'), ids, 'a')).toBe('b');
+    expect(mapOfRemote(remoteId('east'), ids, 'b')).toBeNull();
+  });
+
+  it('leads nowhere with no match or several', () => {
+    expect(mapOfRemote(remoteId('west'), ids, 'a')).toBeNull();
+    expect(mapOfRemote(remoteId('east'), { ...ids, c: 'east' }, 'a')).toBeNull();
+  });
+
+  it('leads nowhere until every cluster has its ID read', () => {
+    expect(mapOfRemote(remoteId('east'), { ...ids, d: undefined }, 'a')).toBeNull();
+  });
+
+  it('leads nowhere for an unknown cluster or a local peer', () => {
+    expect(mapOfRemote(remoteId('unknown'), { ...ids, c: 'unknown' }, 'a')).toBeNull();
+    expect(mapOfRemote('east', ids, 'a')).toBeNull();
   });
 });

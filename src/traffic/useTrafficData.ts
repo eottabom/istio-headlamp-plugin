@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { forgetPrometheus, promQuery } from '../lib/prometheus';
-import { Flow, flowsFromResult } from '../lib/trafficParse';
-import { namespaceTrafficQuery, Window, workloadTrafficQuery } from '../lib/trafficQuery';
+import { clusterIdFromResult, Flow, flowsFromResult } from '../lib/trafficParse';
+import {
+  clusterIdQuery,
+  namespaceTrafficQuery,
+  Window,
+  workloadTrafficQuery,
+} from '../lib/trafficQuery';
 
 export interface TrafficData {
   status: 'idle' | 'loading' | 'ready' | 'error';
@@ -81,4 +86,25 @@ export function useTrafficData(
   }, [read]);
 
   return { ...(state.key === key ? state.data : EMPTY), refresh: () => read(true) };
+}
+
+/** Istio cluster IDs found, by cluster and Prometheus: one never changes for a cluster. */
+const clusterIds = new Map<string, Promise<string | null | undefined>>();
+
+/**
+ * The Istio cluster ID of `cluster`, by its Prometheus (clusterIdQuery). Null when the
+ * answer names none or several, undefined when the read failed and the ID is not known:
+ * both asked again next time, as traffic may have started since.
+ */
+export function readClusterId(cluster: string, prefix: string): Promise<string | null | undefined> {
+  const key = `${cluster}|${prefix}`;
+  let id = clusterIds.get(key);
+  if (!id) {
+    id = promQuery(cluster, prefix, clusterIdQuery()).then(clusterIdFromResult, () => undefined);
+    clusterIds.set(key, id);
+    id.then(v => {
+      if (!v) clusterIds.delete(key);
+    });
+  }
+  return id;
 }

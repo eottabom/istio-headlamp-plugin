@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   anyOf,
+  clusterIdQuery,
   flowHistoryQuery,
   historyQuery,
   historyRange,
@@ -161,5 +162,15 @@ describe('historyRange', () => {
     expect(r.end - r.start).toBe(24 * 3600);
     expect(r.start % r.step).toBe(0);
     expect(historyRange(Date.UTC(2026, 11, 7, 12)).end).toBe(r.end);
+  });
+});
+
+describe('cluster ID query', () => {
+  const q = clusterIdQuery();
+
+  it("groups the reporter's end by its cluster, every byte metric, no rate or namespace", () => {
+    const of = (end: string) =>
+      `group by (${end}_cluster) ({__name__=~"${BYTES.join('|')}", reporter="${end}"})`;
+    expect(q).toBe(`${of('source')} or ${of('destination')}`);
   });
 });

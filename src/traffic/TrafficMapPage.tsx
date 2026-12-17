@@ -39,7 +39,7 @@ import {
   useUpdateNodeInternals,
 } from '@xyflow/react';
 import reactFlowCss from '@xyflow/react/dist/base.css?inline';
-import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, ReactNode, Ref, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Link as RouterLink, useHistory, useLocation } from 'react-router-dom';
 import { PrometheusState, usePrometheus } from '../lib/prometheus';
@@ -76,6 +76,7 @@ import {
   TrafficGraph,
 } from '../lib/trafficGraph';
 import { edgeWidth, groupId, Layout, layoutGraph, NODE_H, NODE_W } from '../lib/trafficLayout';
+import { isRemote, mapOfRemote } from '../lib/trafficParse';
 import {
   DEFAULT_WINDOW,
   flowHistoryQuery,
@@ -102,10 +103,11 @@ import {
   closeDetails,
   EdgeDetails,
   NodeDetails,
+  RemoteMaps,
   useDetailsActivity,
   Workloads,
 } from './TrafficDetails';
-import { useTrafficData } from './useTrafficData';
+import { readClusterId, useTrafficData } from './useTrafficData';
 import { useTrafficHistory } from './useTrafficHistory';
 
 const nodeTypes = { traffic: TrafficNodeView, group: NamespaceGroup };
@@ -439,6 +441,8 @@ interface MapSettings {
 interface MapStatus {
   ready: boolean;
   loading: boolean;
+  /** Whether its traffic has a peer in another cluster of the mesh. */
+  remote: boolean;
 }
 
 /**
@@ -446,6 +450,8 @@ interface MapStatus {
  * Headlamp's filter, so the rest is shared too.
  */
 function MapToolbar(props: {
+  /** The toolbar, which a map scrolled to is kept under while it sticks. */
+  barRef: Ref<HTMLDivElement>;
   settings: MapSettings;
   loading: boolean;
   /** Whether a drawn map has a Prometheus to read again. */
@@ -461,6 +467,7 @@ function MapToolbar(props: {
   return (
     // Kept in view while the page scrolls down to another cluster's map.
     <Box
+      ref={props.barRef}
       padding={2}
       pb={1}
       display="flex"
@@ -527,9 +534,11 @@ function MapToolbar(props: {
 
 /**
  * A cluster's section when several are selected: a frame titled by the cluster, whose
- * title folds the map away (not drawn nor read) and back.
+ * title folds the map away (not drawn, its traffic not read) and back.
  */
 function ClusterFrame(props: {
+  /** The frame, which a remote cluster's node scrolls to. */
+  frameRef: (frame: HTMLDivElement | null) => void;
   cluster: string;
   open: boolean;
   onToggle: () => void;
@@ -538,6 +547,7 @@ function ClusterFrame(props: {
   const { cluster, open } = props;
   return (
     <Box
+      ref={props.frameRef}
       sx={{ mx: 2, mb: 2, border: 1, borderColor: 'divider', borderRadius: 1, overflow: 'hidden' }}
     >
       <Typography variant="h6" component="h2" sx={{ m: 0 }}>
@@ -571,12 +581,47 @@ function ClusterFrame(props: {
   );
 }
 
+/**
+ * Reads the Istio cluster ID of a cluster for the page, its map drawn or folded, so that
+ * another map's remote node can lead to it. Null when its Prometheus has no answer to
+ * give, undefined while a failed read leaves it unknown; a Refresh asks again for an ID
+ * not found.
+ */
+function ClusterIdReader(props: {
+  cluster: string;
+  refreshes: number;
+  onId: (cluster: string, id: string | null | undefined) => void;
+}) {
+  const { cluster, onId } = props;
+  const prom = usePrometheus(cluster);
+  const prefix = prom.state === 'ok' ? proxyPath(prom.endpoint) : null;
+  const found = prom.state !== 'checking';
+  useEffect(() => {
+    if (!found) return;
+    if (!prefix) {
+      onId(cluster, null);
+      return;
+    }
+    // A read for a Prometheus since replaced is dropped.
+    let live = true;
+    readClusterId(cluster, prefix).then(id => {
+      if (live) onId(cluster, id);
+    });
+    return () => {
+      live = false;
+    };
+  }, [found, prefix, props.refreshes]);
+  return null;
+}
+
 /** The map of one cluster: its own Prometheus, query, lists and side panel. */
 function TrafficCanvas(props: {
   cluster: string;
   multi: boolean;
   settings: MapSettings;
   onStatus: (cluster: string, status: MapStatus) => void;
+  /** Where its remote peers lead, with several clusters selected. */
+  maps: RemoteMaps | null;
 }) {
   const { cluster, multi, settings, onStatus } = props;
   const { shown, groupBy, fold, hideSmall, rateWindow } = settings;
@@ -623,7 +668,11 @@ function TrafficCanvas(props: {
   }, [settings.refreshes]);
   const ready = prom.state === 'ok';
   const loading = traffic.status === 'loading';
-  useEffect(() => onStatus(cluster, { ready, loading }), [ready, loading]);
+  const remote = useMemo(
+    () => traffic.flows.some(f => isRemote(f.source) || isRemote(f.target)),
+    [traffic.flows]
+  );
+  useEffect(() => onStatus(cluster, { ready, loading, remote }), [ready, loading, remote]);
 
   useEffect(() => {
     setSelected(null);
@@ -685,6 +734,7 @@ function TrafficCanvas(props: {
           content: (
             <NodeDetails
               node={selectedNode}
+              maps={props.maps}
               traffic={nodeRates}
               cluster={cluster}
               workloads={workloads}
@@ -715,6 +765,7 @@ function TrafficCanvas(props: {
           content: (
             <EdgeDetails
               edge={edge}
+              maps={props.maps}
               rows={edgeFlows(traffic.flows, view, graph, edge)}
               cluster={cluster}
               workloads={workloads}
@@ -896,6 +947,13 @@ export function TrafficMapPage() {
     (cluster: string, s: MapStatus) => setStatus(prev => ({ ...prev, [cluster]: s })),
     []
   );
+  // The Istio cluster ID of each cluster, once read (ClusterIdReader).
+  const [ids, setIds] = useState<Record<string, string | null | undefined>>({});
+  const onClusterId = useCallback(
+    (cluster: string, id: string | null | undefined) =>
+      setIds(prev => (prev[cluster] === id ? prev : { ...prev, [cluster]: id })),
+    []
+  );
   const settings: MapSettings = {
     shown,
     groupBy: pickedGroupBy ?? defaultGroupBy(namespaces),
@@ -904,7 +962,7 @@ export function TrafficMapPage() {
     rateWindow,
     refreshes,
   };
-  // Maps folded away by their title, which are then not drawn nor read.
+  // Maps folded away by their title, which are then not drawn, their traffic not read.
   const [folded, setFolded] = useState(new Set<string>());
   const toggle = (cluster: string) => {
     const fold = !folded.has(cluster);
@@ -917,12 +975,43 @@ export function TrafficMapPage() {
       return next;
     });
   };
+  const toolbar = useRef<HTMLDivElement>(null);
+  const frames = useRef(new Map<string, HTMLDivElement>());
+  // The cluster whose map a remote node led to, scrolled to once unfolded.
+  const [shownMap, setShownMap] = useState<string | null>(null);
+  const goTo = (cluster: string) => {
+    setFolded(prev => {
+      if (!prev.has(cluster)) return prev;
+      const next = new Set(prev);
+      next.delete(cluster);
+      return next;
+    });
+    setShownMap(cluster);
+  };
+  useEffect(() => {
+    if (!shownMap) return;
+    setShownMap(null);
+    const frame = frames.current.get(shownMap);
+    if (!frame) return;
+    // Under the toolbar while it sticks, which it does not on a phone.
+    const bar = toolbar.current;
+    const sticky = bar && getComputedStyle(bar).position === 'sticky';
+    frame.style.scrollMarginTop = `${sticky ? bar.offsetHeight : 0}px`;
+    frame.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    frame.querySelector<HTMLElement>('h2 button')?.focus({ preventScroll: true });
+  }, [shownMap]);
+  // Only the clusters selected now: one deselected keeps the ID it had.
+  const selectedIds = Object.fromEntries(clusters.map(c => [c, ids[c]]));
+  const mapsOf = (cluster: string): RemoteMaps | null =>
+    multi ? { mapOf: peer => mapOfRemote(peer, selectedIds, cluster), goTo } : null;
   // With one cluster left, its map is drawn whatever it was before.
   const drawn = clusters.filter(c => !multi || !folded.has(c));
   // A folded map keeps the status it last had: the toolbar stays while all are folded.
   const ready = clusters.some(c => status[c]?.ready);
   const loading = drawn.some(c => status[c]?.loading);
   const refreshable = drawn.some(c => status[c]?.ready);
+  // The IDs are read only once a map has a remote node to lead on.
+  const remote = clusters.some(c => status[c]?.remote);
   const flip = (k: EdgeKind) =>
     setShown(prev => {
       const next = new Set(prev);
@@ -931,7 +1020,13 @@ export function TrafficMapPage() {
     });
   const canvas = (cluster: string) => (
     <ReactFlowProvider>
-      <TrafficCanvas cluster={cluster} multi={multi} settings={settings} onStatus={onStatus} />
+      <TrafficCanvas
+        cluster={cluster}
+        multi={multi}
+        settings={settings}
+        onStatus={onStatus}
+        maps={mapsOf(cluster)}
+      />
     </ReactFlowProvider>
   );
 
@@ -946,9 +1041,20 @@ export function TrafficMapPage() {
         }}
       >
         <SectionHeader title="Traffic Map" />
+        {multi &&
+          remote &&
+          clusters.map(cluster => (
+            <ClusterIdReader
+              key={cluster}
+              cluster={cluster}
+              refreshes={refreshes}
+              onId={onClusterId}
+            />
+          ))}
         {/* Nothing to set while no map has a Prometheus to read. */}
         {ready && (
           <MapToolbar
+            barRef={toolbar}
             settings={settings}
             loading={loading}
             refreshable={refreshable}
@@ -964,6 +1070,10 @@ export function TrafficMapPage() {
           clusters.map(cluster => (
             <ClusterFrame
               key={cluster}
+              frameRef={frame => {
+                if (frame) frames.current.set(cluster, frame);
+                else frames.current.delete(cluster);
+              }}
               cluster={cluster}
               open={!folded.has(cluster)}
               onToggle={() => toggle(cluster)}

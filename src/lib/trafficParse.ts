@@ -132,6 +132,38 @@ export function flowsFromResult(result: Sample[] | null | undefined): Flow[] {
   return [...flows.values()];
 }
 
+/**
+ * A clusterIdQuery answer -> the Istio cluster ID it names, or null: when it names none
+ * (no cluster labels, or no traffic yet), or several (a Prometheus shared by clusters).
+ */
+export function clusterIdFromResult(result: Sample[] | null | undefined): string | null {
+  const ids = new Set<string>();
+  for (const s of result ?? []) {
+    for (const v of [s.metric?.source_cluster, s.metric?.destination_cluster]) {
+      if (!unknown(v)) ids.add(v!);
+    }
+  }
+  return ids.size === 1 ? [...ids][0] : null;
+}
+
+/**
+ * The selected cluster whose Istio cluster ID a remote peer names: only once every
+ * cluster's ID is read (undefined until then), when exactly one has it, and it is not
+ * `self`, the cluster of the map. A link then never shows and goes again.
+ */
+export function mapOfRemote(
+  peer: string,
+  ids: Record<string, string | null | undefined>,
+  self: string
+): string | null {
+  if (!isRemote(peer)) return null;
+  const id = remoteCluster(peer);
+  if (id === UNKNOWN_CLUSTER) return null;
+  if (Object.values(ids).some(v => v === undefined)) return null;
+  const matches = Object.keys(ids).filter(c => ids[c] === id);
+  return matches.length === 1 && matches[0] !== self ? matches[0] : null;
+}
+
 export function formatRate(bytesPerSec: number): string {
   const units = ['B/s', 'kB/s', 'MB/s', 'GB/s'];
   let v = bytesPerSec;

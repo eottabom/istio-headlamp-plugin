@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest';
+import dagre from '@dagrejs/dagre';
+import { describe, expect, it, vi } from 'vitest';
 import { buildGraph, EdgeKind, GraphView } from '../lib/trafficGraph';
 import {
   ARROW,
@@ -113,6 +114,59 @@ function ringOfBoxes() {
 }
 
 describe('namespace boxes', () => {
+  // dagre once threw on this map, laid out with its boxes in one graph.
+  it('lay out a map dagre once failed on', () => {
+    const pairs = [
+      ['ns0/w1', 'ns5/w0'],
+      ['ns6/w2', 'ns4/w0'],
+      ['ns6/w2', 'ns1/w0'],
+      ['ns6/w2', 'ns2/w0'],
+      ['ns6/w2', 'ns5/w2'],
+      ['ns5/w0', 'ns4/w0'],
+      ['ns5/w1', 'ns9/w0'],
+      ['ns5/w1', 'ns1/w2'],
+      ['ns5/w1', 'ns3/w1'],
+      ['ns5/w1', 'ns8/w0'],
+      ['ns5/w1', 'ns0/w2'],
+      ['ns3/w0', 'ns7/w2'],
+      ['ns0/w0', 'ns9/w0'],
+      ['ns9/w0', 'ns6/w3'],
+      ['ns9/w0', 'ns5/w2'],
+      ['ns1/w0', 'ns1/w1'],
+      ['ns1/w2', 'ns3/w1'],
+      ['ns1/w2', 'ns8/w0'],
+      ['ns7/w1', 'ns8/w0'],
+      ['ns4/w1', 'ns0/w2'],
+      ['ns4/w1', 'ns5/w2'],
+      ['ns7/w0', 'ns0/w2'],
+      ['ns7/w2', 'ns0/w2'],
+    ];
+    const g = buildGraph(
+      pairs.map(([a, b]) => flow(a, b)),
+      inside(...Array.from({ length: 10 }, (_, i) => `ns${i}`))
+    );
+    const { nodes, groups } = layoutGraph(g);
+    expect(nodes.size).toBe(g.nodes.length);
+    expect(groups.size).toBe(10);
+  });
+
+  it('are left out when dagre fails on the map, the map still drawn', () => {
+    const g = buildGraph([flow('a/x', 'b/y'), flow('b/y', 'a/z')], inside('a', 'b'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const spy = vi.spyOn(dagre, 'layout').mockImplementationOnce(() => {
+      throw new TypeError("Cannot read properties of undefined (reading 'dummy')");
+    });
+    try {
+      const { nodes, groups } = layoutGraph(g);
+      expect(nodes.size).toBe(3);
+      expect(groups.size).toBe(0);
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      spy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it('hug their workloads, with room for the title', () => {
     const g = buildGraph(
       [flow('a/x', 'a/y'), flow('a/y', 'b/z'), flow(OUTSIDE_IN, 'a/x')],
@@ -198,6 +252,7 @@ describe('rows', () => {
           expect(overlap({ ...nodes.get(n.id)!, w: NODE_W, h: NODE_H }, b)).toBe(false);
   });
 
+  // Namespaces in the order of their workloads, so that boxes make no loop either.
   it('draw every edge down on a map without loops', () => {
     let seed = 3;
     const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
@@ -207,8 +262,8 @@ describe('rows', () => {
         return a === b
           ? null
           : flow(
-              `n${Math.min(a, b) % 3}/w${Math.min(a, b)}`,
-              `n${Math.max(a, b) % 3}/w${Math.max(a, b)}`
+              `n${Math.floor(Math.min(a, b) / 4)}/w${Math.min(a, b)}`,
+              `n${Math.floor(Math.max(a, b) / 4)}/w${Math.max(a, b)}`
             );
       }).filter((f): f is Flow => !!f);
       const g = buildGraph(flows, inside('n0', 'n1', 'n2'));
@@ -327,11 +382,13 @@ describe('edge routes', () => {
 
   // Laid out a workload at a time, boxes stood side by side over the same rows, with
   // no way between them for the edges between boxes further apart.
-  it('pass between the boxes of a map of many namespaces, not through them', () => {
-    const g = ringOfBoxes();
+  /** The edges drawn through the box of a namespace neither end is in. */
+  const throughBoxes = (g: ReturnType<typeof buildGraph>) => {
     const layout = layoutGraph(g);
+    // Laid out without boxes, nothing would pass through one.
+    expect(layout.groups.size).toBe(new Set(g.nodes.map(n => n.namespace)).size);
     const box = (id: string) => groupId(g.nodes.find(n => n.id === id)!.namespace!);
-    const hits = g.edges.flatMap(e => {
+    return g.edges.flatMap(e => {
       const pts = sample(drawn(layout, e));
       return [...layout.groups]
         .filter(
@@ -344,7 +401,25 @@ describe('edge routes', () => {
         )
         .map(([id]) => `${e.id} ${id}`);
     });
-    expect(hits).toEqual([]);
+  };
+
+  it('pass between the boxes of a map of many namespaces, not through them', () => {
+    expect(throughBoxes(ringOfBoxes())).toEqual([]);
+  });
+
+  // Workloads calling down, namespaces calling each other: a/web calls b/api, and
+  // b/worker a/cache.
+  it('pass between the boxes of namespaces that call each other, on random graphs', () => {
+    let seed = 5;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    for (let run = 0; run < 30; run++) {
+      const ids = Array.from({ length: 16 }, (_, i) => `n${Math.floor(rnd() * 6)}/w${i}`);
+      const flows = ids.flatMap((a, i) =>
+        ids.slice(i + 1).flatMap(b => (rnd() < 0.15 ? [flow(a, b)] : []))
+      );
+      const g = buildGraph(flows, inside(...ids.map(id => id.split('/')[0])));
+      expect(throughBoxes(g)).toEqual([]);
+    }
   });
 
   // A box laid out on its own packed its workloads as close as its own edges let it,

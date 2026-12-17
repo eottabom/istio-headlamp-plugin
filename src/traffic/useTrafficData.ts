@@ -26,7 +26,8 @@ const cache = new Map<string, { at: number; data: TrafficData }>();
 /**
  * Traffic in `cluster` between namespaces, or between workloads: those of `namespaces`,
  * or of the whole cluster when none is given. One query per read; nothing reads again
- * until `refresh`, or the level, the namespaces or the window change.
+ * until `refresh`, or the level, the namespaces or the window change. A new window keeps
+ * the flows of the last one while it loads, so that the map and its selection stay.
  */
 export function useTrafficData(
   cluster: string,
@@ -35,20 +36,22 @@ export function useTrafficData(
   namespaces: string[],
   window: Window
 ) {
-  const key = `${cluster}|${prefix}|${level}|${namespaces.join(',')}|${window}`;
-  const [state, setState] = useState({ key: '', data: EMPTY });
+  const scope = `${cluster}|${prefix}|${level}|${namespaces.join(',')}`;
+  const key = `${scope}|${window}`;
+  const [state, setState] = useState({ key: '', scope: '', data: EMPTY });
 
   const read = useCallback(
     async (force: boolean) => {
       if (!prefix || !cluster) return;
       const hit = cache.get(key);
       if (!force && hit && Date.now() - hit.at < CACHE_MS) {
-        setState({ key, data: hit.data });
+        setState({ key, scope, data: hit.data });
         return;
       }
       setState(prev => ({
         key,
-        data: { ...(prev.key === key ? prev.data : EMPTY), status: 'loading' },
+        scope,
+        data: { ...(prev.scope === scope ? prev.data : EMPTY), status: 'loading' },
       }));
       const started = performance.now();
       const byWorkload = level === 'workload';
@@ -65,7 +68,7 @@ export function useTrafficData(
           ms: Math.round(performance.now() - started),
         };
         cache.set(key, { at: Date.now(), data });
-        setState(prev => (prev.key === key ? { key, data } : prev));
+        setState(prev => (prev.key === key ? { key, scope, data } : prev));
       } catch (e) {
         // Not a refusal: the service may be gone, so the next open looks for it again.
         if ((e as { status?: number }).status !== 403) forgetPrometheus(cluster);
@@ -74,7 +77,7 @@ export function useTrafficData(
             ? 'Not allowed to read Prometheus through the API server (services/proxy)'
             : (e as Error).message ?? 'query failed';
         setState(prev =>
-          prev.key === key ? { key, data: { ...prev.data, status: 'error', error } } : prev
+          prev.key === key ? { key, scope, data: { ...prev.data, status: 'error', error } } : prev
         );
       }
     },
@@ -85,7 +88,13 @@ export function useTrafficData(
     read(false);
   }, [read]);
 
-  return { ...(state.key === key ? state.data : EMPTY), refresh: () => read(true) };
+  const data =
+    state.key === key
+      ? state.data
+      : state.scope === scope
+      ? { ...state.data, status: 'loading' as const }
+      : EMPTY;
+  return { ...data, refresh: () => read(true) };
 }
 
 /** Istio cluster IDs found, by cluster and Prometheus: one never changes for a cluster. */

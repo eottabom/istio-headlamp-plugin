@@ -379,25 +379,6 @@ function compactX(graph: TrafficGraph, g: dagre.graphlib.Graph) {
   }
 }
 
-/** Whether `edges`, between `ids`, go round in a loop somewhere. */
-function loops(ids: string[], edges: { source: string; target: string }[]) {
-  const waits = new Map(ids.map(id => [id, 0]));
-  const next = new Map(ids.map(id => [id, [] as string[]]));
-  for (const e of edges)
-    if (e.source !== e.target) {
-      waits.set(e.target, waits.get(e.target)! + 1);
-      next.get(e.source)!.push(e.target);
-    }
-  const ready = ids.filter(id => !waits.get(id));
-  let done = 0;
-  for (; ready.length; done++)
-    for (const w of next.get(ready.pop()!)!) {
-      waits.set(w, waits.get(w)! - 1);
-      if (!waits.get(w)) ready.push(w);
-    }
-  return done < ids.length;
-}
-
 /** dagre's layout of `graph`, its loops kept short and its rows packed. */
 function place(graph: TrafficGraph, width?: (id: string) => number) {
   let g = runDagre(graph, undefined, width);
@@ -414,8 +395,8 @@ function place(graph: TrafficGraph, width?: (id: string) => number) {
  * start in the same row, and the row after the tallest of them starts the next boxes:
  * edges between boxes pass between them, not through them. Returned as dagre's graph of
  * the whole map would be, with the edges' points of the map of boxes. None for a map
- * without boxes, or one whose edges flow down without a loop but go round one from box
- * to box: drawn by box, some would go up.
+ * without boxes. Namespaces calling each other draw some edges between boxes up, even
+ * where the workloads make no loop.
  */
 function nested(graph: TrafficGraph): { g: dagre.graphlib.Graph; rowGaps: number[] } | undefined {
   type Node = TrafficGraph['nodes'][number];
@@ -442,8 +423,6 @@ function nested(graph: TrafficGraph): { g: dagre.graphlib.Graph; rowGaps: number
       .filter(e => blockById.get(e.source) !== blockById.get(e.target))
       .map(e => ({ ...e, source: blockById.get(e.source)!, target: blockById.get(e.target)! })),
   };
-  const ids = (of: TrafficGraph) => of.nodes.map(n => n.id);
-  if (!loops(ids(graph), graph.edges) && loops(ids(blocks), blocks.edges)) return undefined;
 
   // Each box on its own. Stand-ins for the boxes its other edges come from, above, and
   // go to, below, keep room for those edges between its workloads, as for its own.
@@ -587,6 +566,16 @@ function nested(graph: TrafficGraph): { g: dagre.graphlib.Graph; rowGaps: number
 }
 
 export function layoutGraph(graph: TrafficGraph): Layout {
+  try {
+    return layoutOf(graph);
+  } catch (e) {
+    // dagre throws on some graphs; the map is drawn without boxes rather than not at all.
+    console.warn('Traffic Map: laid out without namespace boxes', e);
+    return layoutOf({ ...graph, nodes: graph.nodes.map(n => ({ ...n, namespace: undefined })) });
+  }
+}
+
+function layoutOf(graph: TrafficGraph): Layout {
   const laid = nested(graph);
   const { g, rowGaps } = laid ?? { g: place(graph), rowGaps: [] };
   // Which gap an edge takes in a row it passes: the one nearest the straight line

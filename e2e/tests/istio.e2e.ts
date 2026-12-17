@@ -723,6 +723,74 @@ test('the Traffic Map draws a peer of another cluster apart, without its links',
   const web = page.getByRole('complementary', { name: 'web' });
   await expect(web.getByText('Cluster east', { exact: true })).toBeVisible();
   await expect(web.getByRole('link', { name: 'Cluster east' })).toHaveCount(0);
+  await expect(web.getByRole('button', { name: 'Cluster east', exact: true })).toHaveCount(0);
+});
+
+// With both names of the kind cluster selected, the answers for `${CLUSTER}-b` are edited
+// so that its Istio cluster is `east`, and those for `${CLUSTER}` so that the calls of the
+// edge namespace into web come from `east`: the first map's remote node then leads to the
+// second map.
+test('the Traffic Map leads a remote node to the map of its cluster', async ({ page }) => {
+  test.setTimeout(150_000);
+  const other = `${CLUSTER}-b`;
+  await page.route(
+    url => url.pathname.endsWith('/proxy/api/v1/query'),
+    async route => {
+      const response = await route.fetch();
+      const body = await response.json();
+      const path = new URL(route.request().url()).pathname;
+      for (const s of body.data?.result ?? []) {
+        const m = s.metric ?? {};
+        if (path.includes(`/clusters/${other}/`)) {
+          for (const k of ['source_cluster', 'destination_cluster']) {
+            if (m[k] === 'Kubernetes') m[k] = 'east';
+          }
+        } else if (m.reporter === 'destination' && m.source_workload_namespace === 'edge') {
+          m.source_cluster = 'east';
+        }
+      }
+      await route.fulfill({ response, json: body });
+    }
+  );
+  await page.goto(`c/${CLUSTER}+${other}/istio/traffic-map`);
+  const maps = page.locator('.istio-traffic-map');
+  const remote = maps.first().locator('.react-flow__node').filter({ hasText: 'Other cluster' });
+  await expect(async () => {
+    await page.reload();
+    await expect(remote).toBeVisible({ timeout: 10_000 });
+  }).toPass({ timeout: 120_000 });
+
+  // Its peers name it with a link to that map. A click on the map closes the panel.
+  await maps.first().locator('.react-flow__node').filter({ hasText: 'web' }).first().click();
+  const web = page.getByRole('complementary', { name: 'web' });
+  await expect(web.getByRole('button', { name: 'Cluster east', exact: true })).toBeVisible();
+  await maps
+    .first()
+    .locator('.react-flow__pane')
+    .click({ position: { x: 8, y: 120 } });
+  await expect(web).toHaveCount(0);
+
+  // Below the first map, the second map is scrolled to, under the toolbar on top.
+  const heading = page.getByRole('heading', { name: other, exact: true });
+  await expect(heading).not.toBeInViewport();
+  await remote.click();
+  const panel = page.getByRole('complementary', { name: 'east' });
+  const link = panel.getByRole('button', { name: other, exact: true });
+  await link.click();
+  await expect(heading).toBeInViewport();
+  const bottom = async () => {
+    const box = await page.getByRole('button', { name: 'Refresh' }).boundingBox();
+    return box!.y + box!.height;
+  };
+  await expect
+    .poll(async () => (await heading.boundingBox())!.y - (await bottom()))
+    .toBeGreaterThanOrEqual(0);
+
+  // Folded away, it is unfolded. Its title is named as the panel's link.
+  await heading.getByRole('button').click({ position: { x: 24, y: 16 } });
+  await expect(maps).toHaveCount(1);
+  await link.click();
+  await expect(maps).toHaveCount(2);
 });
 
 // dev.sh lists the cluster a second time as `${CLUSTER}-b`. With an address that does
@@ -735,6 +803,11 @@ test('the Traffic Map draws one map per selected cluster, from its own Prometheu
   await withSettings(page, {
     prometheus: [{ clusters: [other], address: 'istio-system/prometheus:9091' }],
   });
+  // No map has a remote node, so no cluster's Istio ID is asked for.
+  let idReads = 0;
+  page.on('request', r => {
+    if (decodeURIComponent(r.url()).includes('group by (source_cluster)')) idReads++;
+  });
   await page.goto(`c/${CLUSTER}+${other}/istio/traffic-map`);
   const map = page.locator('.istio-traffic-map');
   const shop = map.locator('.react-flow__node').filter({ hasText: 'shop' }).first();
@@ -742,6 +815,7 @@ test('the Traffic Map draws one map per selected cluster, from its own Prometheu
     await page.reload();
     await expect(shop).toBeVisible({ timeout: 10_000 });
   }).toPass({ timeout: 120_000 });
+  expect(idReads).toBe(0);
   await expect(page.getByRole('heading', { name: CLUSTER, exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: other, exact: true })).toBeVisible();
   await expect(map).toHaveCount(1);

@@ -191,3 +191,14 @@ export function flowHistoryQuery(from: HistoryTarget, to: HistoryTarget): string
   const sum = flows(`${POLICY}, ${CLUSTERS}`, HISTORY.window, inner => inner(m));
   return `label_replace(label_replace(${sum}, "dir", "in", "", ""), "edge", "true", "", "")`;
 }
+
+/**
+ * The Istio cluster ID of the cluster whose Prometheus answers: the cluster of the
+ * reporter's end, which is the proxy's own. No namespace filter and no rate(), so idle
+ * workloads count too; a source and a destination report come back as two series.
+ */
+export function clusterIdQuery(): string {
+  const of = (end: 'source' | 'destination') =>
+    `group by (${end}_cluster) ({__name__=~"${BYTES.join('|')}", reporter="${end}"})`;
+  return `${of('source')} or ${of('destination')}`;
+}

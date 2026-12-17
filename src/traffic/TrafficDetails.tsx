@@ -82,6 +82,33 @@ const WORKLOAD_KINDS = [
 
 const isFold = (id: string) => id.startsWith('fold:');
 
+/**
+ * The maps of the other selected clusters a remote peer leads to, given as props: the
+ * panels are kept in Headlamp's store, which freezes them, and a React context in
+ * them would then fail.
+ */
+export interface RemoteMaps {
+  /** The cluster whose map a remote peer leads to, if one. */
+  mapOf: (peer: string) => string | null;
+  /** Shows that cluster's map: unfolds it and scrolls to it. */
+  goTo: (cluster: string) => void;
+}
+
+/** A button that leads to the map of `cluster`, named `children`. */
+function MapLink(props: { maps: RemoteMaps; cluster: string; children: ReactNode }) {
+  return (
+    <Tooltip title={`Show the map of ${props.cluster}`} describeChild>
+      <MuiLink
+        component="button"
+        onClick={() => props.maps.goTo(props.cluster)}
+        sx={{ textAlign: 'left' }}
+      >
+        {props.children}
+      </MuiLink>
+    </Tooltip>
+  );
+}
+
 /** Why a lookup found no page: no such workload, or one read refused or failed. */
 const LOOKUP_TEXT = {
   missing: 'No Deployment, StatefulSet, DaemonSet or Job',
@@ -94,8 +121,14 @@ const LOOKUP_TEXT = {
  * no known kind: it is looked up on click, one GET per kind, until one is found or a
  * read answers other than "not found".
  */
-function PeerLink(props: { peer: string; cluster: string; workloads: Workloads }) {
-  const { peer, cluster, workloads } = props;
+function PeerLink(props: {
+  peer: string;
+  cluster: string;
+  workloads: Workloads;
+  maps?: RemoteMaps | null;
+}) {
+  const { peer, cluster, workloads, maps } = props;
+  const map = maps?.mapOf(peer);
   const history = useHistory();
   // Read when the lookup ends, as the selection may change while it runs.
   const selected = useRef<string[]>([]);
@@ -110,6 +143,13 @@ function PeerLink(props: { peer: string; cluster: string; workloads: Workloads }
     };
   }, [peer, cluster]);
   // Not in this cluster: a workload here of the same name is another one.
+  if (maps && map) {
+    return (
+      <MapLink maps={maps} cluster={map}>
+        {peerLabel(peer)}
+      </MapLink>
+    );
+  }
   if (isOutside(peer) || isRemote(peer)) return <>{peerLabel(peer)}</>;
   if (!peer.includes('/')) {
     return (
@@ -176,9 +216,10 @@ function PeerTable(props: {
   /** The cluster of the map: its links, lookups and pods are there. */
   cluster: string;
   workloads: Workloads;
+  maps?: RemoteMaps | null;
   onLocate?: (peer: string) => void;
 }) {
-  const { title, rows, cluster, workloads, onLocate } = props;
+  const { title, rows, cluster, workloads, maps, onLocate } = props;
   // Under the width of Peer, Security and Rate on one line, as on a phone, the chip goes
   // under the peer's name, so the name keeps the width of the Security column.
   return (
@@ -212,7 +253,7 @@ function PeerTable(props: {
               <TableRow key={`${r.peer}|${r.kind}`}>
                 <TableCell sx={{ overflowWrap: 'anywhere' }}>
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                    <PeerLink peer={r.peer} cluster={cluster} workloads={workloads} />
+                    <PeerLink peer={r.peer} cluster={cluster} workloads={workloads} maps={maps} />
                     {onLocate && (
                       <IconButton
                         size="small"
@@ -355,13 +396,16 @@ export function NodeDetails(props: {
   /** The cluster of the map: its links, lookups and pods are there. */
   cluster: string;
   workloads: Workloads;
+  /** Where its remote peers lead, with several clusters selected. */
+  maps?: RemoteMaps | null;
   onOpenNamespace: (namespace: string) => void;
   onUnfold: (foldId: string) => void;
   onLocate: (peer: string) => void;
   /** The 24 h chart of one direction, drawn at the top of its column. */
   history?: (dir: 'in' | 'out') => ReactNode;
 }) {
-  const { node, traffic, cluster, workloads } = props;
+  const { node, traffic, cluster, workloads, maps } = props;
+  const map = maps?.mapOf(node.id);
   const workloadList = (
     <Box sx={{ display: 'flex', flexDirection: 'column' }}>
       {traffic.workloads.map(w => (
@@ -374,7 +418,7 @@ export function NodeDetails(props: {
   if (fold) {
     rows.push({
       name: fold.side === 'out' ? 'Destinations of' : 'Sources of',
-      value: <PeerLink peer={fold.node} cluster={cluster} workloads={workloads} />,
+      value: <PeerLink peer={fold.node} cluster={cluster} workloads={workloads} maps={maps} />,
     });
   } else if (node.app) {
     rows.push({ name: 'App', value: `${node.namespace}/${node.name}` });
@@ -395,6 +439,16 @@ export function NodeDetails(props: {
     else if (node.count) rows.push({ name: 'Workloads', value: node.count });
   } else if (node.kind === 'remote') {
     rows.push({ name: 'Cluster', value: remoteCluster(node.id) });
+    if (maps && map) {
+      rows.push({
+        name: 'Map',
+        value: (
+          <MapLink maps={maps} cluster={map}>
+            {map}
+          </MapLink>
+        ),
+      });
+    }
     rows.push({ name: 'Peers', value: 'Workloads of another cluster of the mesh' });
   } else {
     rows.push({
@@ -435,6 +489,7 @@ export function NodeDetails(props: {
           rows={traffic[fold.side]}
           cluster={cluster}
           workloads={workloads}
+          maps={maps}
         />
       ) : (
         // In and Out side by side when each gets the width of its peer table (Peer,
@@ -458,6 +513,7 @@ export function NodeDetails(props: {
                 rows={traffic[dir]}
                 cluster={cluster}
                 workloads={workloads}
+                maps={maps}
                 onLocate={props.onLocate}
               />
             </Box>
@@ -474,12 +530,16 @@ export function EdgeDetails(props: {
   /** The cluster of the map: its links, lookups and pods are there. */
   cluster: string;
   workloads: Workloads;
+  /** Where its remote ends lead, with several clusters selected. */
+  maps?: RemoteMaps | null;
   /** The 24 h chart of the edge, below its rows. */
   history?: ReactNode;
 }) {
-  const { edge, rows, cluster, workloads } = props;
-  const end = (id: string) =>
-    isFold(id) ? 'Folded peers' : <PeerLink peer={id} cluster={cluster} workloads={workloads} />;
+  const { edge, rows, cluster, workloads, maps } = props;
+  const link = (peer: string) => (
+    <PeerLink peer={peer} cluster={cluster} workloads={workloads} maps={maps} />
+  );
+  const end = (id: string) => (isFold(id) ? 'Folded peers' : link(id));
   return (
     <>
       <Rows
@@ -506,12 +566,8 @@ export function EdgeDetails(props: {
           <TableBody>
             {rows.map(r => (
               <TableRow key={`${r.source}>${r.target}`}>
-                <TableCell sx={{ overflowWrap: 'anywhere' }}>
-                  <PeerLink peer={r.source} cluster={cluster} workloads={workloads} />
-                </TableCell>
-                <TableCell sx={{ overflowWrap: 'anywhere' }}>
-                  <PeerLink peer={r.target} cluster={cluster} workloads={workloads} />
-                </TableCell>
+                <TableCell sx={{ overflowWrap: 'anywhere' }}>{link(r.source)}</TableCell>
+                <TableCell sx={{ overflowWrap: 'anywhere' }}>{link(r.target)}</TableCell>
                 <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
                   {formatRate(r.rate)}
                 </TableCell>

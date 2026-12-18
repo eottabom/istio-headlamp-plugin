@@ -37,15 +37,15 @@ import {
   Panel,
   ReactFlow,
   ReactFlowProvider,
-  useReactFlow,
-  useStoreApi,
-  useUpdateNodeInternals,
+  useStore,
 } from '@xyflow/react';
 import reactFlowCss from '@xyflow/react/dist/base.css?inline';
 import {
   Fragment,
+  HTMLAttributes,
   ReactNode,
   Ref,
+  RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -74,6 +74,8 @@ import {
   edgeFlows,
   edgeFocus,
   EdgeKind,
+  Findable,
+  findable,
   focusGraph,
   FOLD_OVER,
   GraphView,
@@ -106,6 +108,7 @@ import {
   EDGE_TEXT,
   EdgeData,
   edgeStyle,
+  fadedOpacity,
   HiddenFlows,
   Legend,
   MAP_CSS,
@@ -124,6 +127,7 @@ import {
   useDetailsActivity,
   Workloads,
 } from './TrafficDetails';
+import { MIN_ZOOM, useMapViewport } from './useMapViewport';
 import { readClusterId, useTrafficData } from './useTrafficData';
 import { useTrafficHistory } from './useTrafficHistory';
 
@@ -132,7 +136,6 @@ const edgeTypes = { traffic: TrafficEdgeView };
 /** Over this many edges, the map draws them faint until a node is hovered or selected. */
 const BUSY_EDGES = 40;
 /** The least zoom of the map, as Headlamp's Map has. */
-const MIN_ZOOM = 0.1;
 /** The most time between the clicks of a double-click, in ms. */
 const DOUBLE_CLICK = 400;
 /** Nodes a double-click opens: a namespace, and a fold of peers. */
@@ -417,7 +420,6 @@ function toFlow(
     const data: NodeData = {
       node: n,
       objKind: workloads.get(n.id)?.kind,
-      faded: !!near && !near.nodes.has(n.id),
       totals: totals.get(n.id),
     };
     nodes.push({
@@ -427,6 +429,8 @@ function toFlow(
       parentId: box ? groupId(n.namespace!) : undefined,
       data,
       selected: n.id === selected,
+      // Faded by the map's style unless near: only the nodes that change are drawn again.
+      className: near?.nodes.has(n.id) ? 'near' : undefined,
       width: NODE_W,
       height: NODE_H,
       zIndex: 2,
@@ -457,19 +461,24 @@ function toFlow(
 }
 
 /**
- * How much of the canvas a side panel covers from the right: Headlamp draws a panel
- * snapped to the right over the page. One over all of the canvas is left out.
+ * The nodes or edges of the last drawing whose values have not changed, as they were:
+ * React Flow draws again only what it is handed anew.
  */
-function coveredRight(box: HTMLElement | null): number {
-  if (!box) return 0;
-  const c = box.getBoundingClientRect();
-  let covered = 0;
-  for (const p of document.querySelectorAll('[role="complementary"] > *')) {
-    const r = p.getBoundingClientRect();
-    const beside = r.top < c.bottom && r.bottom > c.top && r.left > c.left + c.width / 4;
-    if (beside && r.left < c.right) covered = Math.max(covered, c.right - r.left);
-  }
-  return covered;
+function kept<T extends Node | Edge>(next: T[], last: Map<string, Node | Edge>): T[] {
+  return next.map(item => {
+    const was = last.get(item.id) as T | undefined;
+    return was && same(was, item) ? was : item;
+  });
+}
+
+/** Equal values, plain objects compared key by key. */
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  const plain = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype;
+  if (!plain(a) || !plain(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(k => same(a[k], b[k]));
 }
 
 /**
@@ -480,6 +489,69 @@ function nodeLabel(n: TrafficNode): string {
   if (n.kind === 'outside-in') return `${n.name}, in`;
   if (n.kind === 'outside-out') return `${n.name}, out`;
   return n.kind === 'workload' && n.namespace ? `${n.namespace}/${n.name}` : n.name;
+}
+
+/**
+ * Find: every node of the map, also those held by a fold node, which is opened for one.
+ * What Hide < 1% leaves out is not on the map to be found.
+ */
+function FindNode(props: {
+  graph: TrafficGraph;
+  hideSmall: boolean;
+  onPick: (found: Findable) => void;
+}) {
+  const { graph } = props;
+  const options = useMemo(() => findable(graph), [graph]);
+  const holder = (id: string) => {
+    const n = graph.nodes.find(x => x.id === id);
+    return n ? nodeLabel(n) : id;
+  };
+  return (
+    <Autocomplete
+      size="small"
+      options={options}
+      getOptionLabel={f => nodeLabel(f.node)}
+      getOptionKey={f => f.node.id}
+      value={null}
+      onChange={(_e, f) => f && props.onPick(f)}
+      blurOnSelect
+      noOptionsText={props.hideSmall ? 'No node; Hide < 1% may leave it out' : 'No node'}
+      renderOption={({ key, ...li }: HTMLAttributes<HTMLLIElement> & { key: string }, f) => (
+        <li key={key} {...li}>
+          <Box>
+            {nodeLabel(f.node)}
+            {f.fold?.foldOf && (
+              <Typography variant="caption" color="text.secondary" component="div">
+                Folded: {f.fold.foldOf.side === 'out' ? 'called by' : 'calls'}{' '}
+                {holder(f.fold.foldOf.node)}
+              </Typography>
+            )}
+          </Box>
+        </li>
+      )}
+      sx={{ width: 240, bgcolor: 'background.paper' }}
+      renderInput={params => (
+        <TextField
+          {...params}
+          placeholder="Find a node"
+          inputProps={{ ...params.inputProps, 'aria-label': 'Find a node' }}
+        />
+      )}
+    />
+  );
+}
+
+/**
+ * Marks the canvas while a node is near the selection or the mouse, which fades the rest.
+ * Read from React Flow's own nodes, so that the mark and the nodes it spares are drawn
+ * in the same frame.
+ */
+function FocusFlag(props: { canvas: RefObject<HTMLDivElement> }) {
+  const focus = useStore(s => s.nodes.some(n => n.className === 'near'));
+  useLayoutEffect(() => {
+    props.canvas.current?.toggleAttribute('data-focus', focus);
+  }, [focus]);
+  return null;
 }
 
 function Centered({ children }: { children: ReactNode }) {
@@ -698,9 +770,6 @@ function TrafficCanvas(props: {
   const { cluster, multi, settings, onStatus } = props;
   const { shown, groupBy, fold, hideSmall, rateWindow } = settings;
   const theme = useTheme();
-  const flow = useReactFlow();
-  const store = useStoreApi();
-  const updateNodeInternals = useUpdateNodeInternals();
   const prom = usePrometheus(cluster);
   const [namespaces, setNamespaces] = useSelectedNamespaces();
   // Fold nodes opened by a double-click, until the namespaces change.
@@ -719,10 +788,6 @@ function TrafficCanvas(props: {
    * fades the others, and React Flow then loses the native double-click.
    */
   const lastClick = useRef<{ id: string; at: number } | null>(null);
-  // Counted up by what picks a node to be brought into view: Find, the trail, a peer's
-  // locate; the view is fitted once for each.
-  const [fitAsked, setFitAsked] = useState(0);
-  const fitDone = useRef(fitAsked);
   const [objectsByNs, setObjectsByNs] = useState<Record<string, Workloads>>({});
 
   const view: GraphView = useMemo(
@@ -815,6 +880,18 @@ function TrafficCanvas(props: {
     [graph, focusOnly, focusNear]
   );
   const { key, layout } = useStableLayout(drawn, graph);
+  const { canvasBox, overlay, askFit } = useMapViewport({
+    ready: prom.state === 'ok',
+    key,
+    drawn,
+    layout,
+    near,
+    focusNear,
+    focusOnly,
+    selected,
+    selectedEdge,
+    doubleClickLeft,
+  });
   // Widths are against the busiest edge of the whole map, whatever is drawn.
   const maxRate = useMemo(() => graph.edges.reduce((max, e) => Math.max(max, e.rate), 0), [graph]);
   // What each card shows, counted as its panel counts it.
@@ -822,10 +899,24 @@ function TrafficCanvas(props: {
     () => nodeTotals(traffic.flows, view, graph.nodes),
     [traffic.flows, view, graph.nodes]
   );
-  const { nodes, edges } = useMemo(
-    () => toFlow(drawn, layout, near ?? hoverNear, selected, workloads, theme, totals, maxRate),
-    [drawn, layout, near, hoverNear, selected, workloads, theme, totals, maxRate]
-  );
+  // What has not changed since the last drawing is handed over as it was.
+  const lastFlow = useRef<Map<string, Node | Edge>>(new Map());
+  const { nodes, edges } = useMemo(() => {
+    const next = toFlow(
+      drawn,
+      layout,
+      near ?? hoverNear,
+      selected,
+      workloads,
+      theme,
+      totals,
+      maxRate
+    );
+    const flowNodes = kept(next.nodes, lastFlow.current);
+    const flowEdges = kept(next.edges, lastFlow.current);
+    lastFlow.current = new Map([...flowNodes, ...flowEdges].map(i => [i.id, i]));
+    return { nodes: flowNodes, edges: flowEdges };
+  }, [drawn, layout, near, hoverNear, selected, workloads, theme, totals, maxRate]);
   // A namespace box clicked stands for the namespace.
   const selectedNode =
     graph.nodes.find(n => n.id === selected) ??
@@ -845,7 +936,7 @@ function TrafficCanvas(props: {
     target ? historyQuery(target) : edgeQuery
   );
   const select = (id: string | null, fit = false) => {
-    if (fit && id) setFitAsked(n => n + 1);
+    if (fit && id) askFit();
     setSelected(id);
     setSelectedEdge(null);
     setTrail(t => (!id ? [] : focusOnly ? walkTo(t, id, graph) : [id]));
@@ -939,142 +1030,6 @@ function TrafficCanvas(props: {
     () => select(null)
   );
 
-  /*
-   * The one place the view moves. It is fitted to the whole drawing when that changes,
-   * not when only the rates do, or to the selection and its peers when there is one;
-   * with Selection only, to what is left of the last selection once it is cleared. A
-   * selection picked from Find, the trail or a peer's locate is brought into view; one
-   * clicked on the map stays where it is, the view moved only to keep it clear of the
-   * side panel. The nodes are measured again first: React Flow draws an edge once it
-   * has measured both its ends, and when two maps load together it sometimes misses
-   * that first measure for good.
-   */
-  const fitted = useRef<{ key: string; near: Near | null; shown: boolean }>({
-    key: '',
-    near: null,
-    shown: false,
-  });
-  // Bumped when the canvas narrows or widens just after a selection, as its panel opens.
-  const [resized, setResized] = useState(0);
-  const lastResized = useRef(resized);
-  useEffect(() => {
-    // With Selection only, the new selection is drawn first: the view moves after that,
-    // also when it draws the same nodes as the last one.
-    if (focusOnly && focusNear !== near) return;
-    // The view moves only once a second click of a double-click can no longer come.
-    const t = setTimeout(() => {
-      const fit = fitAsked !== fitDone.current;
-      fitDone.current = fitAsked;
-      updateNodeInternals(nodes.map(n => n.id));
-      const before = fitted.current;
-      const changed = key !== before.key;
-      const reflow = resized !== lastResized.current;
-      lastResized.current = resized;
-      // Clear of the breadcrumbs and Find above, and of a panel drawn over the right.
-      const box = canvasBox.current?.getBoundingClientRect();
-      const inset = {
-        top: 96,
-        left: 24,
-        bottom: 24,
-        right: coveredRight(canvasBox.current) + 24,
-      };
-      const padding = {
-        top: `${inset.top}px`,
-        left: `${inset.left}px`,
-        bottom: `${inset.bottom}px`,
-        right: `${inset.right}px`,
-      } as const;
-      /*
-       * A selection wider than the zoom floor lets in, such as a workload calling a
-       * hundred of its own namespace, which are never folded, takes the floor down with
-       * it until it is cleared.
-       */
-      const isDrawn = (id: string) => drawn.nodes.some(n => n.id === id);
-      const show = (all: string[]) => {
-        const ids = all.filter(isDrawn);
-        if (!ids.length) return;
-        const bounds = flow.getNodesBounds(ids);
-        const needed =
-          box && bounds.width && bounds.height
-            ? Math.min(
-                (box.width - inset.left - inset.right) / bounds.width,
-                (box.height - inset.top - inset.bottom) / bounds.height
-              )
-            : MIN_ZOOM;
-        const floor = Math.min(MIN_ZOOM, Math.max(needed, 0.001));
-        store.getState().setMinZoom(floor);
-        flow.fitView({
-          nodes: ids.map(id => ({ id })),
-          padding,
-          minZoom: floor,
-          maxZoom: 1,
-          duration: 200,
-        });
-      };
-      // Moved no further than it takes to bring the nodes clear of the edges and panel.
-      const reveal = (ids: string[]) => {
-        if (!box || !ids.length) return;
-        const b = flow.getNodesBounds(ids);
-        const { x, y, zoom } = flow.getViewport();
-        const into = (at: number, size: number, from: number, to: number) =>
-          at < from ? from - at : at + size > to ? Math.max(to - (at + size), from - at) : 0;
-        const dx = into(b.x * zoom + x, b.width * zoom, inset.left, box.width - inset.right);
-        const dy = into(b.y * zoom + y, b.height * zoom, inset.top, box.height - inset.bottom);
-        if (dx || dy) flow.setViewport({ x: x + dx, y: y + dy, zoom }, { duration: 200 });
-      };
-      // What is left of the last selection on the map now drawn, if anything.
-      const kept = (on: Near | null) => [...(on?.nodes ?? [])].filter(isDrawn);
-      // A node, a namespace by its box, or an edge by its ends.
-      const clicked = () => {
-        const edge = drawn.edges.find(e => e.id === selectedEdge);
-        if (edge) return [edge.source, edge.target];
-        if (!selected) return [];
-        return [selected, groupId(selected)]
-          .filter(id => isDrawn(id) || layout.groups.has(id))
-          .slice(0, 1);
-      };
-      const ids = [...(near?.nodes ?? [])];
-      fitted.current = { key, near, shown: false };
-      if (!near) store.getState().setMinZoom(MIN_ZOOM);
-      if (near && (fit || changed || (reflow && before.shown))) {
-        show(ids);
-        fitted.current.shown = true;
-      } else if (changed && focusOnly && kept(before.near).length) show(kept(before.near));
-      else if (changed) {
-        store.getState().setMinZoom(MIN_ZOOM);
-        flow.fitView({ padding, duration: 150 });
-      } else reveal(clicked());
-    }, Math.max(50, doubleClickLeft(selected)));
-    return () => clearTimeout(t);
-  }, [key, selected, selectedEdge, resized, fitAsked, focusNear]);
-  const canvasBox = useRef<HTMLDivElement>(null);
-  const selectedAt = useRef(0);
-  useEffect(() => {
-    selectedAt.current = Date.now();
-  }, [selected, selectedEdge]);
-  useEffect(() => {
-    const box = canvasBox.current;
-    if (!box) return;
-    // It calls back once on observing, and many times while a panel slides in.
-    let first = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const observer = new ResizeObserver(() => {
-      if (first) {
-        first = false;
-        return;
-      }
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (Date.now() - selectedAt.current < 1500) setResized(n => n + 1);
-      }, 100);
-    });
-    observer.observe(box);
-    return () => {
-      observer.disconnect();
-      clearTimeout(timer);
-    };
-  }, [prom.state === 'ok']);
-
   if (prom.state !== 'ok') {
     return <PrometheusStatus prom={prom} />;
   }
@@ -1104,7 +1059,10 @@ function TrafficCanvas(props: {
           onChange={(n, o) => setObjectsByNs(prev => ({ ...prev, [n]: o }))}
         />
       ))}
-      <Box ref={canvasBox} sx={{ flexGrow: 1, position: 'relative' }}>
+      <Box
+        ref={canvasBox}
+        sx={{ flexGrow: 1, position: 'relative', '--istio-faded': fadedOpacity(theme) }}
+      >
         <ReactFlow
           nodes={nodes}
           edges={edges}
@@ -1141,59 +1099,54 @@ function TrafficCanvas(props: {
           <Controls showInteractive={false} showFitView={false} showZoom={false}>
             <MapControls />
           </Controls>
+          <FocusFlag canvas={canvasBox} />
           <Panel position="top-left">
-            <Breadcrumbs>
-              {namespaces.length || selectedName ? (
-                <Link component="button" onClick={home}>
-                  Home
-                </Link>
-              ) : (
-                <Typography>Home</Typography>
-              )}
-              {namespaces.length > 0 &&
-                (selectedName ? (
-                  <Link component="button" onClick={() => select(null)}>
-                    {nsText}
+            <Box ref={overlay}>
+              <Breadcrumbs>
+                {namespaces.length || selectedName ? (
+                  <Link component="button" onClick={home}>
+                    Home
                   </Link>
                 ) : (
-                  <Typography>{nsText}</Typography>
-                ))}
-              {focusOnly && trail.length > 1
-                ? trail.map((id, i) =>
-                    i < trail.length - 1 ? (
-                      <Link key={id} component="button" onClick={() => select(id, true)}>
-                        {nameOf(id)}
-                      </Link>
-                    ) : (
-                      <Typography key={id}>{nameOf(id)}</Typography>
-                    )
-                  )
-                : selectedName && <Typography>{selectedName}</Typography>}
-            </Breadcrumbs>
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 1 }}>
-              <Autocomplete
-                size="small"
-                options={graph.nodes.filter(n => n.kind !== 'fold')}
-                getOptionLabel={nodeLabel}
-                getOptionKey={n => n.id}
-                value={null}
-                onChange={(_e, n) => n && select(n.id, true)}
-                blurOnSelect
-                sx={{ width: 240, bgcolor: 'background.paper' }}
-                renderInput={params => (
-                  <TextField
-                    {...params}
-                    placeholder="Find a node"
-                    inputProps={{ ...params.inputProps, 'aria-label': 'Find a node' }}
-                  />
+                  <Typography>Home</Typography>
                 )}
-              />
-              <ChipToggle
-                label="Selection only"
-                active={focusOnly}
-                onClick={() => setFocusOnly(v => !v)}
-                hint="Draw only the selected node or edge and its peers; click a peer to go on"
-              />
+                {namespaces.length > 0 &&
+                  (selectedName ? (
+                    <Link component="button" onClick={() => select(null)}>
+                      {nsText}
+                    </Link>
+                  ) : (
+                    <Typography>{nsText}</Typography>
+                  ))}
+                {focusOnly && trail.length > 1
+                  ? trail.map((id, i) =>
+                      i < trail.length - 1 ? (
+                        <Link key={id} component="button" onClick={() => select(id, true)}>
+                          {nameOf(id)}
+                        </Link>
+                      ) : (
+                        <Typography key={id}>{nameOf(id)}</Typography>
+                      )
+                    )
+                  : selectedName && <Typography>{selectedName}</Typography>}
+              </Breadcrumbs>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 1 }}>
+                <FindNode
+                  graph={graph}
+                  hideSmall={hideSmall}
+                  onPick={({ node, fold }) => {
+                    // A node held by a fold node is drawn on its own: the fold is opened.
+                    if (fold) unfold(fold.id);
+                    select(node.id, true);
+                  }}
+                />
+                <ChipToggle
+                  label="Selection only"
+                  active={focusOnly}
+                  onClick={() => setFocusOnly(v => !v)}
+                  hint="Draw only the selected node or edge and its peers; click a peer to go on"
+                />
+              </Box>
             </Box>
           </Panel>
           <Panel position="top-right">

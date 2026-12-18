@@ -342,6 +342,29 @@ export function drawnNode(g: TrafficGraph, peer: string, from: string): string |
   return fold?.id ?? null;
 }
 
+/** A node Find lists: drawn, or held by `fold`, a fold node drawn in its place. */
+export interface Findable {
+  node: TrafficNode;
+  fold?: TrafficNode;
+}
+
+/**
+ * The nodes Find can reach: those drawn, and the peers held by fold nodes, each once (by
+ * the first fold node that holds it). Fold nodes themselves are not listed.
+ */
+export function findable(g: TrafficGraph): Findable[] {
+  const listed = new Set(g.nodes.map(n => n.id));
+  const found: Findable[] = g.nodes.filter(n => n.kind !== 'fold').map(node => ({ node }));
+  for (const fold of g.nodes) {
+    for (const peer of fold.foldOf?.peers ?? []) {
+      if (listed.has(peer)) continue;
+      listed.add(peer);
+      found.push({ node: nodeOf(peer), fold });
+    }
+  }
+  return found;
+}
+
 /** What a node exchanges with one peer, for one security, summed. */
 export interface PeerRow {
   peer: string;

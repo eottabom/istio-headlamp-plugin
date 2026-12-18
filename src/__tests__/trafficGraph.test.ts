@@ -7,6 +7,7 @@ import {
   edgeFlows,
   edgeFocus,
   EdgeKind,
+  findable,
   focusGraph,
   foldId,
   GraphView,
@@ -340,6 +341,46 @@ describe('edgeFocus and drawnNode', () => {
     expect(drawnNode(g, 'a', 'mon')).toBe('a');
     expect(drawnNode(g, 'ns3', 'mon')).toBe(foldId('mon', 'out'));
     expect(drawnNode(g, 'gone', 'mon')).toBeNull();
+  });
+});
+
+describe('findable', () => {
+  const ids = (g: ReturnType<typeof buildGraph>) =>
+    findable(g).map(f => [f.node.id, f.fold?.id ?? null]);
+
+  it('lists the nodes drawn, and a folded peer once, by the fold node holding it', () => {
+    const out = Array.from({ length: 12 }, (_, i) => flow('mon', `ns${i}`, 'mtls'));
+    const into = Array.from({ length: 12 }, (_, i) => flow(`ns${i}`, 'db', 'mtls'));
+    const g = buildGraph([...out, ...into, flow('a', 'mon', 'mtls')], {
+      ...top,
+      foldOver: 10,
+    });
+    const found = ids(g);
+    expect(found.filter(([id]) => id === 'ns3')).toHaveLength(1);
+    expect(found).toContainEqual(['a', null]);
+    expect(found).toContainEqual(['mon', null]);
+    expect(found.some(([id]) => id.startsWith('fold:'))).toBe(false);
+    const ns3 = findable(g).find(f => f.node.id === 'ns3')!;
+    expect(ns3.node).toEqual({ id: 'ns3', kind: 'namespace', name: 'ns3' });
+    expect(g.nodes.some(n => n.id === ns3.fold!.id)).toBe(true);
+    expect(ns3.fold!.foldOf!.peers).toContain('ns3');
+    // Its fold opened, the node is drawn.
+    const opened = buildGraph([...out, ...into, flow('a', 'mon', 'mtls')], {
+      ...top,
+      foldOver: 10,
+      unfolded: new Set([ns3.fold!.id]),
+    });
+    expect(opened.nodes.some(n => n.id === 'ns3')).toBe(true);
+  });
+
+  it('names a folded workload or app as the map does', () => {
+    const flows = Array.from({ length: 12 }, (_, i) => ({
+      ...flow('mon/agent', `ns${i}/w`, 'mtls'),
+      targetApp: 'shop',
+    }));
+    const g = buildGraph(flows, { ...top, groupBy: 'app', foldOver: 10 });
+    const found = findable(g).find(f => f.fold)!.node;
+    expect(found).toEqual(expect.objectContaining({ kind: 'workload', name: 'shop', app: true }));
   });
 });
 

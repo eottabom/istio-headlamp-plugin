@@ -1,0 +1,36 @@
+# The same in both clusters of dev/kind-istio-multicluster.sh: a client calling echo.mc,
+# whose endpoints are in both clusters, so about half its calls cross to the other one.
+# Each Prometheus then has a flow of each direction between the clusters, reported by
+# sidecars on both ends.
+apiVersion: v1
+kind: Namespace
+metadata: {name: mc, labels: {istio-injection: enabled}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: echo, namespace: mc}
+spec:
+  selector: {matchLabels: {app: echo}}
+  template:
+    metadata: {labels: {app: echo}}
+    spec:
+      containers:
+        - {name: app, image: "registry.k8s.io/e2e-test-images/agnhost:2.47", args: [netexec, --http-port=8080]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: echo, namespace: mc}
+spec: {selector: {app: echo}, ports: [{name: http, port: 8080}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: client, namespace: mc}
+spec:
+  selector: {matchLabels: {app: client}}
+  template:
+    metadata: {labels: {app: client}}
+    spec:
+      containers:
+        - name: curl
+          image: curlimages/curl:8.11.1
+          command: [sh, -c, "while true; do curl -s -o /dev/null -m 2 http://echo.mc:8080/; sleep 1; done"]

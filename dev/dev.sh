@@ -12,18 +12,29 @@
 #      /headlamp. e2e always starts both and runs the tests against each.
 #      SECOND_CLUSTER=1 lists the cluster a second time, as kind-<cluster>-b, to
 #      try several clusters by hand; e2e always does.
+#      MULTICLUSTER=1 works on two clusters in one mesh instead, kind-<cluster>-1
+#      and -2 (CLUSTER istio-mc, kind-istio-multicluster.sh), in folders, compose
+#      projects and ports of their own (4486; e2e 4496); its e2e runs the
+#      @multicluster tests only.
 # e2e runs in its own compose project and folder, so it never touches a
 # Headlamp left running by `serve`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-export CLUSTER="${CLUSTER:-istio-dev}"
-
-if [ "${1:-}" = e2e ]; then
+if [ "${MULTICLUSTER:-}" = 1 ] && [ "${1:-}" = e2e ]; then
+  export CLUSTER="${CLUSTER:-istio-mc}" PORT="${PORT:-4496}" DEV_DIR="$PWD/.dev-mc/e2e" \
+    COMPOSE_PROJECT_NAME=istio-headlamp-mc-e2e SECOND_CLUSTER=
+  CLUSTERS=("${CLUSTER}-1" "${CLUSTER}-2")
+elif [ "${MULTICLUSTER:-}" = 1 ]; then
+  export CLUSTER="${CLUSTER:-istio-mc}" PORT="${PORT:-4486}" DEV_DIR="$PWD/.dev-mc" \
+    COMPOSE_PROJECT_NAME=istio-headlamp-mc SECOND_CLUSTER=
+  CLUSTERS=("${CLUSTER}-1" "${CLUSTER}-2")
+elif [ "${1:-}" = e2e ]; then
+  export CLUSTER="${CLUSTER:-istio-dev}"
   export PORT="${PORT:-4476}" BASE_PORT="${BASE_PORT:-4477}" PROFILE=base \
     DEV_DIR="$PWD/.dev-e2e" COMPOSE_PROJECT_NAME=istio-headlamp-e2e SECOND_CLUSTER=1
 else
-  export PORT="${PORT:-4466}" DEV_DIR="$PWD/.dev"
+  export CLUSTER="${CLUSTER:-istio-dev}" PORT="${PORT:-4466}" DEV_DIR="$PWD/.dev"
 fi
 # Always include the base profile on teardown so no container is orphaned.
 COMPOSE=(docker compose -f "$PWD/dev/compose.yaml" --profile base)
@@ -47,7 +58,14 @@ prepare() {
   # The container reaches the cluster over the kind network, not 127.0.0.1.
   # Done before touching the plugin so a missing cluster fails early. The
   # folders themselves are kept: deleting them would orphan the bind mounts.
-  kind get kubeconfig --name "$CLUSTER" --internal >"$DEV_DIR/kube/config"
+  if [ "${MULTICLUSTER:-}" = 1 ]; then
+    for c in "${CLUSTERS[@]}"; do kind get kubeconfig --name "$c" --internal >"$DEV_DIR/kube/$c"; done
+    KUBECONFIG="$DEV_DIR/kube/${CLUSTERS[0]}:$DEV_DIR/kube/${CLUSTERS[1]}" \
+      kubectl config view --flatten >"$DEV_DIR/kube/config"
+    rm -f "$DEV_DIR/kube/${CLUSTERS[0]}" "$DEV_DIR/kube/${CLUSTERS[1]}"
+  else
+    kind get kubeconfig --name "$CLUSTER" --internal >"$DEV_DIR/kube/config"
+  fi
   # The same cluster under a second name, which Headlamp lists as another
   # cluster: the tests select both to check that each map reads its own.
   if [ "${SECOND_CLUSTER:-}" = 1 ]; then
@@ -81,10 +99,28 @@ serve() {
 }
 
 case "${1:-}" in
-  cluster) ./dev/kind-istio-ambient.sh ;;
+  cluster)
+    if [ "${MULTICLUSTER:-}" = 1 ]; then ./dev/kind-istio-multicluster.sh; else ./dev/kind-istio-ambient.sh; fi
+    ;;
   serve) serve ;;
   e2e)
     shift
+    if [ "${MULTICLUSTER:-}" = 1 ]; then
+      trap '"${COMPOSE[@]}" down >/dev/null 2>&1 || true' EXIT
+      serve
+      # Calls from the other cluster, which the tests are about, not just any traffic:
+      # without routes or remote secrets a client still reports its calls.
+      for c in "${CLUSTERS[@]}"; do
+        KUBE_CONTEXT="kind-$c" PROBE='count(count by (source_cluster) (istio_request_bytes_sum{reporter="destination",source_cluster!="unknown"})) > 1' \
+          ./dev/traffic-addons.sh wait
+      done
+      cd e2e
+      [ -d node_modules ] || npm ci
+      npx playwright install chromium >/dev/null
+      MULTICLUSTER=1 HEADLAMP_URL="http://localhost:${PORT}/" HEADLAMP_CLUSTER="kind-${CLUSTERS[0]}" \
+        HEADLAMP_CLUSTER_2="kind-${CLUSTERS[1]}" npx playwright test "$@"
+      exit
+    fi
     # The extra samples label namespaces of their own; never relabel one by
     # such a name that something else created. One read each: empty means not
     # found, and any other failure stops here rather than counting as absent.
@@ -149,5 +185,5 @@ case "${1:-}" in
     shasum -a 256 dist/main.js
     ;;
   down) "${COMPOSE[@]}" down ;;
-  *) sed -n '2,14p' "$0"; exit 1 ;;
+  *) sed -n '2,18p' "$0"; exit 1 ;;
 esac

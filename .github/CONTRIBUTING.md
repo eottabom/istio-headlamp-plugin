@@ -71,6 +71,11 @@ Traffic Map.
 ./dev/dev.sh down      # stop the containers
 ```
 
+`MULTICLUSTER=1` in front of `cluster` and `e2e` works on two kind clusters in one Istio
+mesh instead (`dev/kind-istio-multicluster.sh`), for the `@multicluster` tests in
+`e2e/tests/multicluster.e2e.ts`. CI runs them when a pull request has the `multicluster`
+label.
+
 ### Tests
 
 Logic that decides what the UI claims, such as which layer enforces a policy, whether a

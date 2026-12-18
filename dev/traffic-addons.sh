@@ -2,10 +2,12 @@
 # What the Traffic Map needs on a cluster that runs Istio: Istio's Prometheus addon and
 # dev/sample-traffic.yaml.
 #
-#   traffic-addons.sh apply   apply both; the addon only when istio-system has no
-#                             prometheus Service
-#   traffic-addons.sh wait    wait until that Prometheus has the Istio byte metrics the
-#                             map looks for, and say why not if it never does
+#   traffic-addons.sh apply       apply both; the addon only when istio-system has no
+#                                 prometheus Service
+#   traffic-addons.sh prometheus  the addon alone, on the same terms
+#   traffic-addons.sh wait        wait until that Prometheus has the Istio byte metrics the
+#                                 map looks for (PROBE: other series), and say why not if
+#                                 it never does
 #
 # kind-istio-ambient.sh applies them when it builds a cluster, and `dev.sh e2e` runs both
 # steps every time, so a cluster built before they were part of the setup gets them too.
@@ -13,14 +15,16 @@
 # older cluster is not given a newer addon; ISTIO_VERSION is used only when the istiod
 # image tag is not a version.
 #
-# Env: KUBE_CONTEXT (kind-$CLUSTER), CLUSTER (istio-dev), ISTIO_VERSION, WAIT_SECONDS (300)
+# Env: KUBE_CONTEXT (kind-$CLUSTER), CLUSTER (istio-dev), ISTIO_VERSION, WAIT_SECONDS (300),
+#      PROBE (a PromQL query that must answer with a series)
 set -euo pipefail
 
 ctx="${KUBE_CONTEXT:-kind-${CLUSTER:-istio-dev}}"
 k() { kubectl --context "$ctx" "$@"; }
 
 # The query the plugin probes a Prometheus with (ISTIO_PROBE in src/lib/prometheusParse.ts).
-PROBE='group({__name__=~"istio_tcp_sent_bytes_total|istio_tcp_received_bytes_total|istio_request_bytes_sum|istio_response_bytes_sum"})'
+PROBE="${PROBE:-}"
+[ -n "$PROBE" ] || PROBE='group({__name__=~"istio_tcp_sent_bytes_total|istio_tcp_received_bytes_total|istio_request_bytes_sum|istio_response_bytes_sum"})'
 
 # major.minor of the running istiod: 1.30.1-distroless -> 1.30.
 istio_release() {
@@ -42,7 +46,7 @@ istio_release() {
   fi
 }
 
-apply() {
+prometheus() {
   # One read: empty means not there, and any other failure stops here.
   local found release
   found="$(k -n istio-system get service prometheus --ignore-not-found -o name)"
@@ -51,6 +55,10 @@ apply() {
     echo "==> Prometheus addon from Istio ${release}"
     k apply -f "https://raw.githubusercontent.com/istio/istio/release-${release}/samples/addons/prometheus.yaml" >/dev/null
   fi
+}
+
+apply() {
+  prometheus
   echo "==> sample traffic"
   k apply -f "$(dirname "$0")/sample-traffic.yaml" >/dev/null
 }
@@ -72,7 +80,7 @@ wait_metrics() {
   local seconds="${WAIT_SECONDS:-300}" body="" url deadline
   url="/api/v1/namespaces/istio-system/services/prometheus:9090/proxy/api/v1/query?query=$(uri "$PROBE")"
   deadline=$((SECONDS + seconds))
-  echo "==> waiting for Istio metrics in istio-system/prometheus (up to ${seconds}s)"
+  echo "==> waiting for Istio metrics in istio-system/prometheus of $ctx (up to ${seconds}s)"
   # The addon's Deployment; a Prometheus set up some other way is only probed.
   if [ -n "$(k -n istio-system get deploy prometheus --ignore-not-found -o name)" ] &&
     ! k -n istio-system rollout status deploy/prometheus --timeout="${seconds}s" >/dev/null; then
@@ -85,14 +93,15 @@ wait_metrics() {
     [[ "$body" == *'"result":[{'* ]] && return
     sleep 5
   done
-  echo "istio-system/prometheus:9090 has no Istio byte metrics after ${seconds}s, so the" >&2
-  echo "Traffic Map tests would fail. Last answer: ${body:0:300}" >&2
+  echo "istio-system/prometheus:9090 of $ctx has no answer to ${PROBE} after ${seconds}s," >&2
+  echo "so the Traffic Map tests would fail. Last answer: ${body:0:300}" >&2
   echo "Check the sample traffic: kubectl --context $ctx get pods -A -l 'app in (loadgen,client)'" >&2
   exit 1
 }
 
 case "${1:-}" in
   apply) apply ;;
+  prometheus) prometheus ;;
   wait) wait_metrics ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

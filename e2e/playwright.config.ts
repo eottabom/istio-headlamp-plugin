@@ -6,12 +6,16 @@ import { defineConfig } from '@playwright/test';
 // it the last segment of a base URL (/headlamp) would be replaced.
 const slash = (url: string) => (url.endsWith('/') ? url : `${url}/`);
 const baseUrl = process.env.HEADLAMP_BASE_URL;
+// Two clusters in one mesh (MULTICLUSTER=1 dev/dev.sh e2e): the @multicluster tests only,
+// which need them, and no others, which need the sample mesh of one cluster.
+const multicluster = process.env.MULTICLUSTER === '1';
 
 export default defineConfig({
   testDir: './tests',
   // Not *.spec/*.test: the plugin's own `npm test` (vitest) collects those
   // anywhere in the repo, and would try to run these without a browser.
-  testMatch: '**/*.e2e.ts',
+  testMatch: multicluster ? '**/multicluster.e2e.ts' : '**/*.e2e.ts',
+  testIgnore: multicluster ? undefined : '**/multicluster.e2e.ts',
   timeout: 60_000,
   expect: { timeout: 20_000 },
   retries: process.env.CI ? 1 : 0,

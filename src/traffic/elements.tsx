@@ -94,13 +94,17 @@ const KubeIcon =
     ));
 
 /** Opacity of what is outside the selection: on a dark page 0.3 all but hides it. */
-const fadedOpacity = (theme: Theme) => (theme.palette.mode === 'dark' ? 0.45 : 0.3);
+export const fadedOpacity = (theme: Theme) => (theme.palette.mode === 'dark' ? 0.45 : 0.3);
 
 /**
  * From the Map's GraphView.css: React Flow gives group nodes a border and a grey
  * background, which the Map removes.
  */
 export const MAP_CSS = `
+/* While a node is selected or under the mouse, all but it and its peers fade. */
+.istio-traffic-map [data-focus] .react-flow__node-traffic:not(.near) {
+  opacity: var(--istio-faded);
+}
 .istio-traffic-map .react-flow__node { transition: transform 0.15s; }
 .istio-traffic-map .react-flow__node:not(.parent):hover { z-index: 1 !important; }
 .istio-traffic-map .react-flow__node-group,
@@ -113,7 +117,6 @@ export interface NodeData {
   node: TrafficNode;
   /** Kubernetes kind of a workload, when known. */
   objKind?: string;
-  faded?: boolean;
   /** Its bytes in and out, by security; none until the rates are read. */
   totals?: NodeTotals;
   [key: string]: unknown;
@@ -361,8 +364,7 @@ const HINT: Partial<Record<TrafficNode['kind'], string>> = {
 };
 
 export const TrafficNodeView = memo(({ data, selected }: NodeProps) => {
-  const theme = useTheme();
-  const { node, objKind, faded, totals } = data as NodeData;
+  const { node, objKind, totals } = data as NodeData;
   const kind = node.app ? 'App' : objKind ?? KIND_TEXT[node.kind];
   const icon = node.app ? 'mdi:apps' : OTHER_ICONS[node.kind];
   const color = KIND_COLOR[node.app ? 'app' : node.kind];
@@ -398,7 +400,6 @@ export const TrafficNodeView = memo(({ data, selected }: NodeProps) => {
         count={node.count}
         tone={color}
         style={{
-          opacity: faded ? fadedOpacity(theme) : 1,
           // A light wash of the colour of its kind, laid over the solid background so
           // edges behind the node stay hidden.
           backgroundImage: `linear-gradient(${tint(color, 6)}, ${tint(color, 6)})`,

@@ -126,7 +126,10 @@ deferred changes land; if they already have, start from the last released tag an
 cherry-pick only the fixes to ship. The source branch must contain the latest release tag.
 The workflow verifies that branch, commits the version, tags it, publishes the release
 tarball and updates Artifact Hub metadata on `main`. After releasing from a release branch,
-merge it back into `main` so the next release finds the tag.
+merge it back into `main` so the next release finds the tag. `scripts/artifacthub-manifest.py`
+builds the Artifact Hub package page from the README, its install notes from the Install
+section and the minimum Headlamp version from Compatibility; edit the README, not the
+manifest. A release branch's README needs the `Headlamp v<x.y> or later` line.
 
 The workflow then calls **Publish GitHub Package**, which publishes the same artifact to
 GHCR for `linux/amd64` and `linux/arm64`, tagged with the exact version and, for the newest

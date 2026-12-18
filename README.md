@@ -131,8 +131,9 @@ A view that cannot read something says what it could not confirm rather than gue
 
 ## Features
 
-Every Istio resource gets its own entry in the sidebar, and only for CRDs the cluster
-actually has.
+Every Istio resource gets its own entry in the sidebar. The entries are always there; on a
+cluster without a resource's CRD, its list page says the CRD is not installed (when the
+plugin can list CRDs).
 
 <img src="docs/images/sidebar.png" alt="Istio section of the Headlamp sidebar" width="260">
 

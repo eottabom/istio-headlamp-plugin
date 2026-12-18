@@ -78,6 +78,9 @@ jobs:
           fi
           echo "branch=$SOURCE_BRANCH" >>"$GITHUB_OUTPUT"
           echo "sha=$source_sha" >>"$GITHUB_OUTPUT"
+          # The catalogue script comes from main, like this workflow: a release
+          # branch cut at an older tag may not have it, or only an older copy.
+          cp scripts/artifacthub-manifest.py "$RUNNER_TEMP/artifacthub-manifest.py"
           git checkout --detach "$source_sha"
 
       - uses: actions/setup-node@v5
@@ -132,7 +135,7 @@ jobs:
           echo "checksum=$(sha256sum "$tarball" | cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
 
       # Each release gets its own manifest, started from the newest existing one
-      # so descriptions, screenshots and install notes carry forward. Earlier
+      # so descriptions, screenshots and links carry forward. Earlier
       # directories are never touched: their checksums match their tarballs.
       - name: Manifest for this version
         env:
@@ -169,9 +172,9 @@ jobs:
               count=1,
               flags=re.M,
           )
-          s = re.sub(r'(headlamp/plugin/archive-url: ).*$', rf'\1"{url}"', s, count=1, flags=re.M)
+          s = re.sub(r'^(  headlamp/plugin/archive-url: ).*$', rf'\1"{url}"', s, count=1, flags=re.M)
           s = re.sub(
-              r'(headlamp/plugin/archive-checksum: ).*$',
+              r'^(  headlamp/plugin/archive-checksum: ).*$',
               rf'\1"SHA256:{checksum}"',
               s,
               count=1,
@@ -180,28 +183,20 @@ jobs:
           open(path, 'w').write(s)
           PY
 
-          # The catalogue install instructions pin a version in a shell snippet. Left
-          # alone they keep telling people to download the previous release.
-          sed -i -E "s/^([[:space:]]*)VERSION=[0-9]+\.[0-9]+\.[0-9]+$/\1VERSION=${VERSION}/" \
-            "$MANIFEST"
-
-          # Keep the clickable release asset link in both install guides current.
-          # Earlier manifests name the archive as it was packed then, which the
-          # scoped package name changed, so match any archive name here.
-          sed -i -E "s@releases/download/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/[A-Za-z0-9._-]+\.tar\.gz@releases/download/v${VERSION}/${TARBALL}@g; s@\[(\`?)[A-Za-z0-9._-]*istio-headlamp-plugin-[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\.tar\.gz(\`?)\]@[\1${TARBALL}\3]@g" \
-            "$MANIFEST"
-
-          sed -i -E "s@(ghcr.io/${GITHUB_REPOSITORY}:)[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?@\1${VERSION}@g" \
-            "$MANIFEST"
-
-      # ArtifactHub renders `readme` as the package page. Regenerating it from
-      # README.md here is what keeps the two from drifting: the manifest is
-      # rewritten every release anyway, so the page follows the repository
-      # without anyone remembering to copy it across. An inline field rather
+      # ArtifactHub renders `readme` as the package page and `install` behind
+      # its INSTALL button. Both, and the minimum Headlamp, are rebuilt from
+      # README.md here, so the catalogue follows the repository instead of
+      # carrying the previous release's copy forward. Inline fields rather
       # than a README.md beside the manifest, which would commit a second copy
-      # of the README for every release.
-      - name: Package README for the catalogue
-        run: python3 scripts/artifacthub-readme.py README.md --manifest "$MANIFEST"
+      # of the README for every release. The README is the source branch's, so
+      # the page describes the code this release ships.
+      - name: Catalogue page and install notes from the README
+        env:
+          VERSION: ${{ inputs.version }}
+          TARBALL: ${{ steps.package.outputs.tarball }}
+        run: |
+          python3 "$RUNNER_TEMP/artifacthub-manifest.py" README.md \
+            --version "$VERSION" --tarball "$TARBALL" --manifest "$MANIFEST"
 
       # Artifact Hub shows `changes` as the release's changelog in the catalogue.
       # Built from the conventional-commit subjects since the previous tag, so

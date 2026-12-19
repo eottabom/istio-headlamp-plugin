@@ -40,6 +40,12 @@ jobs:
       - name: Type check
         run: npm run tsc
 
+      # The release builds Artifact Hub's page and install notes from the
+      # README with this script. Running its tests here makes a README edit it
+      # can no longer read fail now rather than at the next release.
+      - name: Artifact Hub manifest script
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
       # Runs the unit tests once, with coverage. No threshold: only a failing
       # test fails the step, never the percentage.
       - name: Test

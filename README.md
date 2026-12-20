@@ -185,7 +185,8 @@ Every page ends with a **Full spec** section, so nothing in the resource is ever
 
 ### Istio context on built-in pages
 
-Istio sections are injected into Headlamp's own resource views:
+On a cluster with Istio, as its API groups tell, sections are injected into Headlamp's own
+resource views:
 
 - **Service** → VirtualServices routing to it, DestinationRules for its host, ServiceEntries
   claiming that host, AuthorizationPolicies, and its waypoint.

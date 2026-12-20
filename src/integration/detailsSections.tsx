@@ -39,6 +39,7 @@ import type { ZtunnelPresence } from '../lib/ztunnelPresence';
 import { IstioObject } from '../resources/base';
 import { DestinationRule, ServiceEntry, VirtualService } from '../resources/networking';
 import { AuthorizationPolicy, PeerAuthentication } from '../resources/security';
+import { WhereIstio } from './whereIstio';
 
 /**
  * Istio context injected into Headlamp's own Service, Pod and Namespace pages.
@@ -147,6 +148,14 @@ function ResourceLinks({
 }
 
 export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
+  return (
+    <WhereIstio cluster={resource.cluster}>
+      <ServiceIstioDetails resource={resource} />
+    </WhereIstio>
+  );
+}
+
+function ServiceIstioDetails({ resource }: { resource: KubeObject }) {
   const name = resource.metadata.name;
   const namespace = resource.metadata.namespace ?? '';
 
@@ -362,6 +371,14 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
 }
 
 export function PodIstioSection({ resource }: { resource: KubeObject }) {
+  return (
+    <WhereIstio cluster={resource.cluster}>
+      <PodZtunnelSection resource={resource} />
+    </WhereIstio>
+  );
+}
+
+function PodZtunnelSection({ resource }: { resource: KubeObject }) {
   // Only a pod istio-cni marked enrolled needs to know whether ztunnel runs.
   const enrolled = ambientCaptureOf(resource) === 'enabled';
   const { presence, probe } = useSharedZtunnelPresence(resource.cluster, enrolled);
@@ -506,6 +523,14 @@ function MtlsValue({
 }
 
 export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
+  return (
+    <WhereIstio cluster={resource.cluster}>
+      <NamespaceIstioDetails resource={resource} />
+    </WhereIstio>
+  );
+}
+
+function NamespaceIstioDetails({ resource }: { resource: KubeObject }) {
   const name = resource.metadata.name;
   const meshStatus = useMeshStatus(resource.cluster);
   // This namespace's cluster only: the same namespace in another selected

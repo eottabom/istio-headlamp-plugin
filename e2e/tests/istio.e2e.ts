@@ -1320,3 +1320,12 @@ test('a list is not emptied by a selected cluster without Istio', async ({ page 
   await expect(row).toHaveCount(1);
   await expect(row.getByRole('cell', { name: CLUSTER, exact: true })).toBeVisible();
 });
+
+// `shop` uses shop-waypoint, so ztunnel sees its identity where shop-l4 asks who the client is.
+test('an L4 policy on the client behind a waypoint says what it sees', async ({ page }) => {
+  await go(page, '/istio/authorizationpolicies/shop/shop-l4');
+  await expect(
+    page.getByText("This rule sees the waypoint's identity, not the client's")
+  ).toBeVisible();
+  await expect(page.getByText('L4 — sees the waypoint, not the client')).toBeVisible();
+});

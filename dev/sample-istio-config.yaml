@@ -203,7 +203,8 @@ spec:
     - to: [{operation: {methods: [DELETE], paths: ["/admin/*"]}}]
       when: [{key: "request.headers[x-admin]", values: ["true"]}]
 ---
-# Pure L4 policy -> ztunnel enforces it, no warning.
+# L4 policy -> ztunnel enforces it. It matches on the source namespace, so the
+# plugin says that behind shop-waypoint it sees the waypoint's identity.
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata: {name: shop-l4, namespace: shop}

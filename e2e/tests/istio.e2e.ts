@@ -1306,3 +1306,17 @@ test('the Traffic Map draws one map per selected cluster, from its own Prometheu
   await expect(panel).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Refresh' })).toBeVisible();
 });
+
+// Headlamp v0.46 checks a list's apiVersion on the first cluster alone, and listed
+// nothing anywhere when that failed. The second name stands in for a cluster without
+// Istio, listed first; it is the same cluster, so left alone its rows would repeat.
+test('a list is not emptied by a selected cluster without Istio', async ({ page }) => {
+  const other = `${CLUSTER}-b`;
+  await page.route(`**/clusters/${other}/apis/networking.istio.io/**`, route =>
+    route.fulfill({ status: 404, json: { kind: 'Status', code: 404, message: 'not found' } })
+  );
+  await page.goto(`c/${other}+${CLUSTER}/istio/destinationrules`);
+  const row = page.getByRole('row').filter({ hasText: 'reviews.shop.svc.cluster.local' });
+  await expect(row).toHaveCount(1);
+  await expect(row.getByRole('cell', { name: CLUSTER, exact: true })).toBeVisible();
+});

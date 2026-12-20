@@ -1,7 +1,9 @@
+import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { ResourceListView } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Alert, Box, Typography } from '@mui/material';
 import { ReactNode } from 'react';
 import { isCrdInstalled, useIstioCrds } from '../../lib/detect';
+import { PerClusterList } from './PerClusterList';
 
 export interface IstioListProps {
   title: ReactNode;
@@ -28,6 +30,7 @@ export function GenericList({
   id,
 }: IstioListProps) {
   const { crds, state } = useIstioCrds();
+  const clusters = K8s.useSelectedClusters();
 
   // Say plainly that the CRD is absent rather than showing a permanently empty
   // table. Only a CRD list that answered in every selected cluster says so: a
@@ -36,6 +39,18 @@ export function GenericList({
   if (state === 'complete' && !isCrdInstalled(crds, resourceClass)) {
     return <NotInstalled kind={resourceClass.kind} />;
   }
+
+  const table = { title, resourceClass, id, columns: ['name', 'namespace', ...columns, 'age'] };
+  // The description renders below the table, so it needs its own top spacing:
+  // with an empty table it sat directly under the "no data" box and read as
+  // part of it.
+  const about = description ? (
+    <Box sx={{ px: 2, pt: 1.5, pb: 1 }}>
+      <Typography variant="body2" color="text.secondary">
+        {description}
+      </Typography>
+    </Box>
+  ) : null;
 
   return (
     // Vertical alignment is left to Headlamp, which centres cell content.
@@ -59,25 +74,13 @@ export function GenericList({
         '& table tbody td:last-of-type .MuiIconButton-root': { marginLeft: 0 },
       }}
     >
-      <ResourceListView
-        title={title}
-        resourceClass={resourceClass}
-        id={id}
-        columns={['name', 'namespace', ...columns, 'age']}
-      >
-        {/*
-          The description renders below the table, so it needs its own top
-          spacing: with an empty table it sat directly under the "no data" box
-          and read as part of it.
-        */}
-        {description ? (
-          <Box sx={{ px: 2, pt: 1.5, pb: 1 }}>
-            <Typography variant="body2" color="text.secondary">
-              {description}
-            </Typography>
-          </Box>
-        ) : null}
-      </ResourceListView>
+      {clusters.length > 1 ? (
+        <PerClusterList key={resourceClass.apiName} {...table} clusters={clusters}>
+          {about}
+        </PerClusterList>
+      ) : (
+        <ResourceListView {...table}>{about}</ResourceListView>
+      )}
     </Box>
   );
 }

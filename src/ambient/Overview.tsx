@@ -65,7 +65,7 @@ export function MeshOverview() {
 
 function ClusterOverview({ cluster }: { cluster?: string }) {
   const status = useMeshStatus(cluster);
-  const waypoints = useWaypoints(status.gateways);
+  const waypoints = useWaypoints(status.gateways, cluster);
   const { crds, state: crdState, pending: crdPending } = useIstioCrds(cluster);
   const crdCoverage: Coverage = { state: crdState, pending: crdPending };
   const { query: nsQuery, list: nsList } = useCoveredList(K8s.ResourceClasses.Namespace, {

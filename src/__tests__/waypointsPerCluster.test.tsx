@@ -11,6 +11,7 @@ import { WaypointsPage } from '../ambient/Waypoints';
 const mocks = vi.hoisted(() => ({
   clusters: [] as string[],
   statusCalls: [] as (string | undefined)[],
+  waypointCalls: [] as (string | undefined)[],
 }));
 
 vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
@@ -32,13 +33,16 @@ vi.mock('../ambient/Overview', () => ({
 }));
 vi.mock('../resources/security', () => ({ AuthorizationPolicy: {} }));
 vi.mock('../lib/useWaypoints', () => ({
-  useWaypoints: () => ({
-    waypoints: [],
-    undecided: [],
-    classesFor: () => undefined,
-    loadingFor: () => false,
-    loading: false,
-  }),
+  useWaypoints: (_gateways: unknown[], cluster?: string) => {
+    mocks.waypointCalls.push(cluster);
+    return {
+      waypoints: [],
+      undecided: [],
+      classesFor: () => undefined,
+      loadingFor: () => false,
+      loading: false,
+    };
+  },
 }));
 vi.mock('../lib/useReadScope', () => ({
   useCoveredList: () => ({
@@ -70,6 +74,7 @@ vi.mock('../lib/detect', () => ({
 
 beforeEach(() => {
   mocks.statusCalls.length = 0;
+  mocks.waypointCalls.length = 0;
 });
 
 describe('WaypointsPage', () => {
@@ -77,6 +82,7 @@ describe('WaypointsPage', () => {
     mocks.clusters = ['a', 'b'];
     render(<WaypointsPage />);
     expect(new Set(mocks.statusCalls)).toEqual(new Set(['a', 'b']));
+    expect(new Set(mocks.waypointCalls)).toEqual(new Set(['a', 'b']));
     expect(screen.getAllByRole('heading').map(h => h.textContent)).toEqual(['a', 'b']);
     // Only b's section is unknown; a's istiod does not hide b's failed lookup.
     const unknown = screen.getAllByText(/Cannot determine whether ambient mode is installed/);
@@ -89,6 +95,7 @@ describe('WaypointsPage', () => {
     mocks.clusters = ['a'];
     render(<WaypointsPage />);
     expect(new Set(mocks.statusCalls)).toEqual(new Set([undefined]));
+    expect(new Set(mocks.waypointCalls)).toEqual(new Set([undefined]));
     expect(screen.queryAllByRole('heading')).toHaveLength(0);
   });
 });

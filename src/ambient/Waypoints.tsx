@@ -150,7 +150,7 @@ function ClusterWaypoints({ cluster }: { cluster?: string }) {
     classesFor,
     loadingFor,
     loading: classesLoading,
-  } = useWaypoints(gateways);
+  } = useWaypoints(gateways, cluster);
   const gatewayListState = waypointListState(status.gatewayListState, classesLoading);
   const ns = useCoveredList(K8s.ResourceClasses.Namespace, { cluster });
   const svc = useCoveredList(K8s.ResourceClasses.Service, { cluster });

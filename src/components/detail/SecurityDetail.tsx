@@ -25,7 +25,7 @@ import {
 import { useL7Coverage } from '../../lib/l7coverage';
 import { istiodTrustDomainSupport } from '../../lib/l7decision';
 import { DRY_RUN_ANNOTATION, isDryRun } from '../../lib/l7decision';
-import { ambientPodsNote, enforcementLabel, sidecarSummary } from '../../lib/l7label';
+import { ambientPodsNote, enforcementLabel, policyLabel, sidecarSummary } from '../../lib/l7label';
 import { AMBIENT_REDIRECTION, WAYPOINT_FOR } from '../../lib/labels';
 import { useMeshConfig } from '../../lib/meshConfig';
 import {
@@ -37,6 +37,7 @@ import {
 import { appliesToScope, MeshRoot, meshRoot, someTakeAsRoot } from '../../lib/policyScope';
 import { limitedOnlyBySettings } from '../../lib/readScope';
 import { useCoveredList } from '../../lib/useReadScope';
+import { useWaypointIdentity } from '../../lib/useWaypointIdentity';
 import {
   AuthorizationPolicy,
   AuthorizationPolicySpec,
@@ -69,6 +70,7 @@ export function authorizationPolicyHeaderInfo(ap: AuthorizationPolicy): Row[] {
 export function authorizationPolicySections(ap: AuthorizationPolicy): ReactNode[] {
   return [
     <L7Check key="l7" policy={ap} />,
+    <WaypointIdentityWarning key="identity" policy={ap} />,
     <TrustDomainCheck key="trust-domains" policy={ap} />,
     <RulesSection key="rules" rules={ap.spec.rules} action={ap.action} />,
   ];
@@ -180,8 +182,64 @@ function TrustDomainCheck({ policy }: { policy: AuthorizationPolicy }) {
 
 /** Shows where the policy is enforced, or why its attachment cannot be confirmed. */
 function EnforcementChip({ policy }: { policy: AuthorizationPolicy }) {
-  const { label, color } = enforcementLabel(useL7Coverage(policy));
+  const { label, color } = policyLabel(useL7Coverage(policy), useWaypointIdentity(policy));
   return <Chip size="small" color={color} label={label} variant="outlined" />;
+}
+
+/** An L4 rule on the client's identity, where ztunnel sees a waypoint's instead. */
+function WaypointIdentityWarning({ policy }: { policy: AuthorizationPolicy }) {
+  const check = useWaypointIdentity(policy);
+  if (check.state === 'none' || check.state === 'checking') return null;
+  const fields = <Mono>{check.fields.join(', ')}</Mono>;
+
+  if (check.state === 'unchecked') {
+    return (
+      <ConfigWarning severity="info" title="A waypoint may hide the client's identity">
+        <Typography variant="body2">
+          If a waypoint serves the Services of these workloads, ztunnel sees the waypoint's
+          identity, not the client's, so {fields} would not match the client. Whether one does could
+          not be confirmed from what was read.
+        </Typography>
+      </ConfigWarning>
+    );
+  }
+
+  const allow = (policy.spec?.action ?? 'ALLOW') === 'ALLOW';
+  const one = check.waypoints.length === 1;
+  const outcome = allow
+    ? {
+        yes: 'This ALLOW policy admits every request that comes through, whoever the client is.',
+        no: 'This ALLOW policy admits none of the requests that come through, including those of the clients it names; unless another ALLOW policy admits them, they are denied.',
+        maybe:
+          'Which of the requests that come through this ALLOW policy admits does not depend on who the client is.',
+      }
+    : {
+        yes: 'This DENY policy blocks every request that comes through, whoever the client is.',
+        no: 'This DENY policy blocks nothing that comes through, not even from the clients it means to block.',
+        maybe:
+          'Which of the requests that come through this DENY policy blocks does not depend on who the client is.',
+      };
+  return (
+    <ConfigWarning
+      severity="warning"
+      title="This rule sees the waypoint's identity, not the client's"
+    >
+      <Typography variant="body2">
+        Services of the selected workloads use {one ? 'waypoint' : 'waypoints'}{' '}
+        <Mono>{check.waypoints.map(w => `${w.namespace}/${w.name}`).join(', ')}</Mono>. In ambient
+        mode, on traffic that comes through {one ? 'it' : 'them'}, ztunnel sees the{' '}
+        {one ? 'service account' : 'service accounts'}{' '}
+        <Mono>{check.waypoints.map(w => `${w.namespace}/${w.serviceAccount}`).join(', ')}</Mono>{' '}
+        instead of the client's, and matches {fields} against that. {outcome[check.effect]}
+      </Typography>
+      <Typography variant="body2" sx={{ mt: 1 }}>
+        To match on the client, attach the policy to the waypoint with <Mono>targetRefs</Mono>
+        {allow ? <>, or allow the waypoint's service account here and check clients there</> : null}
+        . Connections that do not go through a waypoint keep the client's identity. Based on the
+        Pods visible now.
+      </Typography>
+    </ConfigWarning>
+  );
 }
 
 function L7Check({ policy }: { policy: AuthorizationPolicy }) {
@@ -430,7 +488,8 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
       Attach the policy to a waypoint with <Mono>targetRefs</Mono>, pointing at the waypoint Gateway
       or at a Service enrolled with one. A <Mono>selector</Mono> cannot do this: only a targetRef
       puts a policy on a waypoint. Otherwise restrict the policy to L4 attributes (ports,
-      principals, namespaces, service accounts, IP blocks).
+      principals, namespaces, service accounts, IP blocks); on traffic through a waypoint, ztunnel
+      matches those identities against the waypoint's.
     </Typography>
   );
   const rules = (indexes: number[]) => indexes.map(i => `rules[${i}]`).join(', ');

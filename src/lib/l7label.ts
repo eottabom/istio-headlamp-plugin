@@ -1,6 +1,7 @@
 import { stoppedIstiodsNoun, stoppedUpdatesClause } from './injectionParse';
 import { L7Coverage } from './l7decision';
 import { AMBIENT_REDIRECTION } from './labels';
+import type { WaypointIdentityCheck } from './waypointIdentity';
 
 /**
  * The "Enforcement layer" chip for an AuthorizationPolicy, as plain data.
@@ -10,6 +11,28 @@ import { AMBIENT_REDIRECTION } from './labels';
 export interface EnforcementLabel {
   label: string;
   color: 'default' | 'info' | 'success' | 'warning' | 'error';
+}
+
+/**
+ * The chip, with what is known of a waypoint in front: a plain L4 verdict
+ * holds only once none is found to stand between the client and ztunnel.
+ */
+export function policyLabel(
+  coverage: L7Coverage,
+  identity: WaypointIdentityCheck
+): EnforcementLabel {
+  if (coverage.state === 'l4') {
+    if (identity.state === 'behind') {
+      return { label: 'L4 — sees the waypoint, not the client', color: 'warning' };
+    }
+    if (identity.state === 'checking') {
+      return { label: 'L4 — checking for a waypoint', color: 'default' };
+    }
+    if (identity.state === 'unchecked') {
+      return { label: 'L4 — waypoint not checked', color: 'default' };
+    }
+  }
+  return enforcementLabel(coverage);
 }
 
 export function enforcementLabel(coverage: L7Coverage): EnforcementLabel {

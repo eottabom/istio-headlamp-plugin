@@ -358,3 +358,110 @@ export const withStoppedRevision: InjectorState = {
     [istiodSlice('1-29'), istiodSlice('1-30', [true])]
   ),
 };
+
+/**
+ * The webhooks of an Istio 1.30.1 install with
+ * `sidecarInjectorWebhook.enableNamespacesByDefault=true`, as read from a kind
+ * cluster: the install's own configuration, `auto.` included, is deactivated,
+ * and the `default` tag's injects, `auto.` taking every namespace without an
+ * injection label. `service` is the istiod Service they call.
+ */
+export const namespacesByDefault = (service = 'istiod') => {
+  const call = {
+    clientConfig: {
+      service: { name: service, namespace: 'istio-system', path: '/inject', port: 443 },
+    },
+    failurePolicy: 'Fail',
+  };
+  const notOptedOut = { matchExpressions: [expr('sidecar.istio.io/inject', 'NotIn', ['false'])] };
+  const tag = {
+    metadata: { name: 'istio-revision-tag-default' },
+    webhooks: [
+      {
+        name: 'rev.namespace.sidecar-injector.istio.io',
+        ...call,
+        namespaceSelector: {
+          matchExpressions: [
+            expr('istio.io/rev', 'In', ['default']),
+            expr('istio-injection', 'DoesNotExist'),
+          ],
+        },
+        objectSelector: notOptedOut,
+      },
+      {
+        name: 'rev.object.sidecar-injector.istio.io',
+        ...call,
+        namespaceSelector: {
+          matchExpressions: [
+            expr('istio.io/rev', 'DoesNotExist'),
+            expr('istio-injection', 'DoesNotExist'),
+          ],
+        },
+        objectSelector: {
+          matchExpressions: [
+            expr('sidecar.istio.io/inject', 'NotIn', ['false']),
+            expr('istio.io/rev', 'In', ['default']),
+          ],
+        },
+      },
+      {
+        name: 'namespace.sidecar-injector.istio.io',
+        ...call,
+        namespaceSelector: { matchExpressions: [expr('istio-injection', 'In', ['enabled'])] },
+        objectSelector: notOptedOut,
+      },
+      {
+        name: 'object.sidecar-injector.istio.io',
+        ...call,
+        namespaceSelector: {
+          matchExpressions: [
+            expr('istio-injection', 'DoesNotExist'),
+            expr('istio.io/rev', 'DoesNotExist'),
+          ],
+        },
+        objectSelector: {
+          matchExpressions: [
+            expr('sidecar.istio.io/inject', 'In', ['true']),
+            expr('istio.io/rev', 'DoesNotExist'),
+          ],
+        },
+      },
+      {
+        name: 'auto.sidecar-injector.istio.io',
+        ...call,
+        namespaceSelector: {
+          matchExpressions: [
+            expr('istio-injection', 'DoesNotExist'),
+            expr('istio.io/rev', 'DoesNotExist'),
+            expr('kubernetes.io/metadata.name', 'NotIn', [
+              'kube-system',
+              'kube-public',
+              'kube-node-lease',
+              'local-path-storage',
+            ]),
+          ],
+        },
+        objectSelector: {
+          matchExpressions: [
+            expr('sidecar.istio.io/inject', 'DoesNotExist'),
+            expr('istio.io/rev', 'DoesNotExist'),
+          ],
+        },
+      },
+    ],
+  };
+  const install = {
+    metadata: { name: 'istio-sidecar-injector' },
+    webhooks: tag.webhooks.map(webhook => ({
+      ...webhook,
+      namespaceSelector: neverMatch,
+      objectSelector: neverMatch,
+    })),
+  };
+  return [install, tag];
+};
+
+export const withNamespacesByDefault: InjectorState = {
+  loading: false,
+  injectors: namespaceInjectors(namespacesByDefault().map(jsonData => ({ jsonData }))),
+};

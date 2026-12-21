@@ -34,11 +34,13 @@ import {
   istiodPod,
   istiodService,
   istiodSlice,
+  namespacesByDefault,
   revisionWebhooks,
   unreadable,
   unrelated,
   withBackends,
   withDefaultTag,
+  withNamespacesByDefault,
   withoutDefaultTag,
   withStoppedRevision,
 } from './injectorFixtures';
@@ -824,6 +826,135 @@ describe('podInjection', () => {
     expect(podInjection({ 'istio.io/rev': '1-31' }, {}, undefined, withStoppedRevision)).toBe(
       undefined
     );
+  });
+});
+
+// sidecarInjectorWebhook.enableNamespacesByDefault: the auto. webhook injects
+// every namespace without an injection label, as read from a kind cluster.
+describe('the auto. webhook of enableNamespacesByDefault', () => {
+  const unlabelled = { 'kubernetes.io/metadata.name': 'apps' };
+  const byDefault = (service?: string) =>
+    namespaceInjectors(namespacesByDefault(service).map(jsonData => ({ jsonData })));
+  const stopped: InjectorState = {
+    loading: false,
+    injectors: withBackends(
+      byDefault('istiod-1-29'),
+      [istiodService('1-29')],
+      [istiodDeployment('1-29', 0)],
+      [istiodSlice('1-29')]
+    ),
+  };
+
+  it('is read beside the namespace webhooks, the deactivated one included', () => {
+    expect(withNamespacesByDefault.injectors.map(i => `${i.configuration} ${i.webhook}`)).toEqual([
+      'istio-sidecar-injector rev.namespace.sidecar-injector.istio.io',
+      'istio-sidecar-injector namespace.sidecar-injector.istio.io',
+      'istio-sidecar-injector auto.sidecar-injector.istio.io',
+      'istio-sidecar-injector object.sidecar-injector.istio.io',
+      'istio-revision-tag-default rev.namespace.sidecar-injector.istio.io',
+      'istio-revision-tag-default namespace.sidecar-injector.istio.io',
+      'istio-revision-tag-default auto.sidecar-injector.istio.io',
+      'istio-revision-tag-default object.sidecar-injector.istio.io',
+    ]);
+  });
+
+  // A Pod labelled sidecar.istio.io/inject=true skips auto. but goes to the
+  // object. webhook beside it, which calls the same istiod.
+  // A Pod labelled sidecar.istio.io/inject=true skips auto. and goes to the
+  // object. webhook beside it, read only where auto. selects the namespace.
+  it('reads the object. webhook beside it, for the namespaces auto. selects', () => {
+    const object = withNamespacesByDefault.injectors.find(
+      i => i.configuration === 'istio-revision-tag-default' && i.webhook.startsWith('object.')
+    )!;
+    expect(selectorText(object.objectSelector!)).toBe(
+      'sidecar.istio.io/inject in (true), !istio.io/rev'
+    );
+    expect(selectorMatches(object.namespaceSelector, unlabelled)).toBe(true);
+    expect(
+      selectorMatches(object.namespaceSelector, { 'kubernetes.io/metadata.name': 'kube-system' })
+    ).toBe(false);
+    // Without auto., the object. webhook is not read.
+    const [tag] = namespacesByDefault().slice(1);
+    const withoutAuto = tag.webhooks.filter(w => !w.name.startsWith('auto.'));
+    expect(
+      namespaceInjectors([{ jsonData: { ...tag, webhooks: withoutAuto } }]).map(i => i.webhook)
+    ).toEqual(['rev.namespace.sidecar-injector.istio.io', 'namespace.sidecar-injector.istio.io']);
+  });
+
+  // auto. skips a Pod that carries the label at all, and object. takes only
+  // `true`: istiod never sees `yes`, so the Pod starts without a sidecar.
+  it('calls no webhook for any other sidecar.istio.io/inject value', () => {
+    for (const injectors of [withNamespacesByDefault, stopped]) {
+      expect(
+        podInjection(unlabelled, { 'sidecar.istio.io/inject': 'yes' }, undefined, injectors)
+      ).toBe('not-called');
+    }
+  });
+
+  it('selects a namespace without injection labels, but not the system ones', () => {
+    expect(injectionCheck(unlabelled, undefined, withNamespacesByDefault)).toBe('selected');
+    expect(
+      injectionCheck(
+        { 'kubernetes.io/metadata.name': 'kube-system' },
+        undefined,
+        withNamespacesByDefault
+      )
+    ).toBe('not-selected');
+    expect(
+      injectionCheck(
+        { ...unlabelled, 'istio-injection': 'disabled' },
+        undefined,
+        withNamespacesByDefault
+      )
+    ).toBe('not-selected');
+    expect(injectionCheck(unlabelled, undefined, withDefaultTag)).toBe('not-selected');
+  });
+
+  it('judges each Pod by the istiod behind it', () => {
+    expect(injectionCheck(unlabelled, undefined, stopped)).toBe('stopped');
+    expect(podInjection(unlabelled, {}, undefined, stopped)).toBe('rejected');
+    expect(
+      podInjection(unlabelled, { 'sidecar.istio.io/inject': 'true' }, undefined, stopped)
+    ).toBe('rejected');
+    expect(
+      podInjection(unlabelled, { 'sidecar.istio.io/inject': 'false' }, undefined, stopped)
+    ).toBe('not-called');
+    // A revision's rev.object. webhook, which is not read, takes the Pod.
+    expect(
+      podInjection(unlabelled, { 'istio.io/rev': '1-30' }, undefined, stopped)
+    ).toBeUndefined();
+    expect(
+      podInjection(
+        unlabelled,
+        { 'istio.io/rev': '1-30', 'sidecar.istio.io/inject': 'false' },
+        undefined,
+        stopped
+      )
+    ).toBe('not-called');
+  });
+
+  // The advice for a namespace out of the mesh is unchanged: every label it
+  // offers keeps auto. from selecting it.
+  it('leaves the enrolment advice as it was', () => {
+    const served: InjectorState = {
+      loading: false,
+      injectors: withBackends(
+        byDefault('istiod-1-29'),
+        [istiodService('1-29')],
+        [istiodDeployment('1-29', 1)],
+        [istiodSlice('1-29', [true])]
+      ),
+    };
+    for (const labels of [
+      { 'kubernetes.io/metadata.name': 'kube-system' },
+      { ...unlabelled, 'istio-injection': 'disabled' },
+    ]) {
+      expect(sidecarEnrolment(labels, undefined, served)).toEqual({
+        state: 'known',
+        labels: ['istio-injection=enabled'],
+        removeInjection: false,
+      });
+    }
   });
 });
 

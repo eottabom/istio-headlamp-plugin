@@ -189,9 +189,24 @@ export function namespaceMeshState(
   }
   // `default` is a revision tag like any other, not "no revision": the
   // unrevisioned webhook and a `default` tag both select istio.io/rev=default.
-  if (injection !== 'enabled' && !rev) {
+  // Without either label only a webhook that injects every namespace without
+  // them, the chart's `auto.` (enableNamespacesByDefault), puts the namespace
+  // in the mesh; until the webhooks are read, the labels decide.
+  const check = injectionCheck(labels, ns.cluster, injectors);
+  const unlabelled = injection !== 'enabled' && !rev;
+  if (unlabelled && check !== 'selected' && check !== 'stopped' && check !== 'skipped') {
     return ambient ?? { mode: 'out-of-mesh', reason: 'no Istio namespace labels' };
   }
+  // The `object.` webhook read beside `auto.` only takes Pods that opt in.
+  const byDefault = unlabelled
+    ? [
+        ...new Set(
+          selectingInjectors(labels, ns.cluster, injectors)
+            .map(i => i.webhook)
+            .filter(webhook => !webhook.startsWith('object.'))
+        ),
+      ].sort()
+    : [];
 
   // istio-injection=enabled takes precedence over istio.io/rev: the revision
   // webhooks require it absent, so the default revision serves the namespace,
@@ -199,7 +214,17 @@ export function namespaceMeshState(
   const byInjection = injection === 'enabled';
   const revision = byInjection && rev ? 'default' : rev;
   const reason =
-    (byInjection
+    (unlabelled
+      ? `no Istio namespace labels; ${
+          byDefault.length === 1
+            ? `sidecar injector webhook ${byDefault[0]} selects`
+            : `sidecar injector webhooks ${byDefault.join(', ')} select`
+        } namespaces without them${
+          byDefault.some(webhook => webhook.startsWith('auto.'))
+            ? ' (enableNamespacesByDefault)'
+            : ''
+        }`
+      : byInjection
       ? `namespace labelled ${SIDECAR_INJECTION}=enabled` +
         (rev && rev !== 'default'
           ? `; ${REVISION}=${rev} is ignored while ${SIDECAR_INJECTION} is set`
@@ -213,7 +238,7 @@ export function namespaceMeshState(
   // The labels only ask for injection; a webhook has to select the namespace.
   // A revision-only install with no `default` tag selects istio.io/rev=default
   // with nothing, and a revision that was removed selects nothing either.
-  switch (injectionCheck(labels, ns.cluster, injectors)) {
+  switch (check) {
     case 'not-selected':
       // With nothing to inject, the data plane label is the one that applies.
       if (ambient) return ambient;
@@ -721,13 +746,19 @@ function podMeshStateOf(
     }
     // Namespace says inject, but this pod has no proxy -- it predates the
     // label or was never restarted. Worth flagging rather than claiming mesh.
+    // Without an injection label, a webhook injects the namespace by default.
+    const nsLabels = labelsOf(namespace) ?? {};
+    const enables =
+      nsLabels[SIDECAR_INJECTION] === undefined && nsLabels[REVISION] === undefined
+        ? 'namespace is injected by default'
+        : 'namespace enables injection';
     return {
       mode: 'out-of-mesh',
       reason: nsState.injectorUnverified
         ? 'namespace labels ask for injection but this pod has no sidecar (restart required? sidecar injector not verified)'
         : restartReason
-        ? `namespace enables injection but this pod has no sidecar, and ${restartReason}`
-        : `namespace enables injection but this pod has no sidecar (restart required?${
+        ? `${enables} but this pod has no sidecar, and ${restartReason}`
+        : `${enables} but this pod has no sidecar (restart required?${
             caveat ? ` not if ${caveat}` : ''
           })`,
     };

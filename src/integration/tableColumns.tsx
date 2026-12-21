@@ -1,7 +1,14 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Typography } from '@mui/material';
-import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { MESH_STYLE, MeshBadge } from '../components/common/Badges';
 import { useSidecarInjectors } from '../lib/injection';
 import {
@@ -112,7 +119,8 @@ function usePodData(cluster: string): PodData {
   // react-query dedupes this across every cell in the table.
   const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
   const injectors = useSidecarInjectors(cluster);
-  return { namespaces, injectors };
+  // Kept while the lists stay the same, so a sort's labels outlive it.
+  return useMemo(() => ({ namespaces, injectors }), [namespaces, injectors]);
 }
 
 const podState = (pod: KubeObject, d: PodData, ztunnel?: ZtunnelPresence) =>
@@ -150,7 +158,10 @@ function useWorkloadData(cluster: string): WorkloadData {
   const { query: replicaSetQuery } = useCoveredList(K8s.ResourceClasses.ReplicaSet);
   const { clusters, limitFor } = useReadScope();
   const injectors = useSidecarInjectors(cluster);
-  return { namespaces, injectors, podQuery, replicaSetQuery, clusters, limitFor };
+  return useMemo(
+    () => ({ namespaces, injectors, podQuery, replicaSetQuery, clusters, limitFor }),
+    [namespaces, injectors, podQuery, replicaSetQuery, clusters, limitFor]
+  );
 }
 
 /**
@@ -237,8 +248,8 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
 /**
  * Sorts rows by the badge label. A sort compares each row many times, and a
  * workload's badge scans every pod, so each row's label is worked out once
- * per snapshot. A reader publishes a new snapshot whenever its lists change,
- * so a label never outlives the data it came from.
+ * per snapshot. A reader publishes a new snapshot only when its lists change,
+ * so a label lasts across sorts but never outlives the data it came from.
  *
  * shortcut: Headlamp re-sorts only when the rows, the columns or the sort
  * change, so a Namespace or injector change alone shows in the next sort;
@@ -273,7 +284,9 @@ function sortByLabel<T extends object>(
  * every watch update (KubeList.applyUpdate), so the badge follows the pod.
  * Not being text, it stays out of the search box (TanStack searches only
  * string and number columns), and filtering on it is off; `sort` orders by
- * the badge instead.
+ * the badge instead. Not being text, it also makes the first click sort
+ * descending (TanStack's getAutoSortDir), and Headlamp passes no
+ * `sortDescFirst` through to change that.
  */
 const meshColumn = (render: (item: any) => JSX.Element, sort: (a: any, b: any) => number) => ({
   id: 'istio-mesh',

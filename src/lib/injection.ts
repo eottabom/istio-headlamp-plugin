@@ -144,7 +144,7 @@ function useBackendList(
   const { query, list } = covered;
   const { items, error, errors, clusterResults } = query;
   const pending = list.state === 'loading';
-  // Keyed by value: clusterResults and the unsent clusters are rebuilt every render.
+  // Keyed by value: the unsent clusters are worked out anew on every render.
   const answeredKey = clusterResults
     ? [...Object.keys(clusterResults), ...list.notRequested].sort().join(',')
     : undefined;

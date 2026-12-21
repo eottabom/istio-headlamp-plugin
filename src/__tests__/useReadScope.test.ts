@@ -6,7 +6,7 @@
 import { renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { settingsKey } from '../lib/readScope';
-import { useCoveredList, useReadScope } from '../lib/useReadScope';
+import { sameList, useCoveredList, useReadScope } from '../lib/useReadScope';
 
 const headlamp = vi.hoisted(() => ({
   clusters: ['a'] as string[],
@@ -70,6 +70,59 @@ describe('useCoveredList', () => {
     expect(inShop.result.current.list.state).toBe('complete');
     const everywhere = renderHook(() => useCoveredList(kind(answered) as any));
     expect(everywhere.result.current.list).toMatchObject({ state: 'partial', limited: true });
+  });
+});
+
+// Headlamp builds a new result, and a new errors array, on every render,
+// while the items and the other fields keep their identity: TanStack's
+// combine keeps an equal clusterResults as it was (replaceEqualDeep).
+describe('useCoveredList result identity', () => {
+  const items = [{}];
+  const clusterResults = { a: {} };
+  const answer = () => ({ items, errors: [], isLoading: false, clusterResults });
+
+  it('keeps the result while Headlamp answers the same', () => {
+    const pods = { ...kind(null), useList: vi.fn(answer) };
+    const { result, rerender } = renderHook(() => useCoveredList(pods as any));
+    const first = result.current.query;
+    rerender();
+    expect(pods.useList).toHaveBeenCalledTimes(2);
+    expect(result.current.query).toBe(first);
+  });
+
+  it('takes the new result once the items change', () => {
+    let current = answer();
+    const pods = { ...kind(null), useList: vi.fn(() => current) };
+    const { result, rerender } = renderHook(() => useCoveredList(pods as any));
+    current = { ...answer(), items: [{}] };
+    rerender();
+    expect(result.current.query).toBe(current);
+  });
+
+  it('compares the fields and the elements of array fields', () => {
+    const error = new Error('denied');
+    expect(
+      sameList({ errors: [error], isLoading: false }, { errors: [error], isLoading: false })
+    ).toBe(true);
+    expect(sameList({ errors: [error] }, { errors: [new Error('denied')] })).toBe(false);
+    expect(sameList({ isLoading: true }, { isLoading: false })).toBe(false);
+    expect(sameList({ items: null }, { items: [] })).toBe(false);
+    expect(sameList({ items: [] }, {})).toBe(false);
+  });
+
+  // While an endpoint fails Headlamp's items field is [], but destructuring
+  // still gives the list last read.
+  it('compares what destructuring gives too', () => {
+    const result = (read: unknown[]) => ({
+      items: [],
+      *[Symbol.iterator]() {
+        yield read;
+        yield null;
+      },
+    });
+    const read = [{}];
+    expect(sameList(result(read), result(read))).toBe(true);
+    expect(sameList(result(read), result([{}]))).toBe(false);
   });
 });
 

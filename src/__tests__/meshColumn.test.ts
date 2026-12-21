@@ -36,21 +36,29 @@ vi.mock('../components/common/SpecSection', () => ({ LabelPairs: () => null }));
 vi.mock('../lib/detect', () => ({ useZtunnelPresence: ztunnel }));
 vi.mock('../lib/injection', () => ({ useSidecarInjectors: () => null }));
 // Shaped like Headlamp's list result: it destructures, but is not an array.
+// Like the real hooks, a result keeps its identity while its list does.
+const queries = vi.hoisted(() => new WeakMap<object, object>());
+const scopes = vi.hoisted(() => new WeakMap<object, object>());
 vi.mock('../lib/useReadScope', () => ({
   // The items are those of this render, as in Headlamp's result.
   useCoveredList: (kind: 'Namespace' | 'Pod' | 'ReplicaSet') => {
     const items = lists[kind];
-    return {
-      query: {
+    if (!queries.has(items)) {
+      queries.set(items, {
         items,
         *[Symbol.iterator]() {
           yield items;
           yield null;
         },
-      },
-    };
+      });
+    }
+    return { query: queries.get(items) };
   },
-  useReadScope: () => ({ clusters: scope.clusters, limitFor: () => undefined }),
+  useReadScope: () => {
+    const { clusters } = scope;
+    if (!scopes.has(clusters)) scopes.set(clusters, { clusters, limitFor: () => undefined });
+    return scopes.get(clusters);
+  },
 }));
 const scope = vi.hoisted(() => ({ clusters: [] as string[] }));
 
@@ -203,6 +211,20 @@ describe('Mesh sort', () => {
     const sorted = [...rows].sort(mesh.sort);
     expect(scans.count).toBe(rows.length);
     expect(sorted[0].metadata.namespace).toBe('mesh');
+  });
+
+  // Headlamp redraws a cell on every watch event; a sort after that, with the
+  // same lists, takes the labels the last sort worked out.
+  it("keeps a workload row's label across sorts while the lists stay the same", () => {
+    const mesh = column('headlamp-workloads');
+    const rows = Array.from({ length: 50 }, (_, i) => workload(`w${i}`, i % 2 ? 'mesh' : 'plain'));
+    lists.Pod = rows.map(w => pod(w.metadata.name, w.metadata.namespace));
+    const { rerender } = render(mesh.render(rows[0]));
+    [...rows].sort(mesh.sort);
+    rerender(mesh.render(rows[0]));
+    scans.count = 0;
+    [...rows].sort(mesh.sort);
+    expect(scans.count).toBe(0);
   });
 
   it('forgets a cluster once its last cell is gone', () => {

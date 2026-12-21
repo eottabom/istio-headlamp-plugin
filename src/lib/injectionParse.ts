@@ -57,11 +57,33 @@ export function selectorMatches(
 
 /**
  * The webhooks that inject a whole namespace: `namespace.` for
- * `istio-injection=enabled`, `rev.namespace.` for `istio.io/rev`, and the single
+ * `istio-injection=enabled`, `rev.namespace.` for `istio.io/rev`, `auto.` for
+ * a namespace with neither (the chart's
+ * `sidecarInjectorWebhook.enableNamespacesByDefault`), and the single
  * `sidecar-injector.istio.io` of older releases. The `object.` webhooks act on
- * pods that opt in by their own label, which says nothing about the namespace.
+ * pods that opt in by their own label, which says nothing about the namespace;
+ * one is read only beside `auto.` (`namespaceInjectors`).
  */
-const NAMESPACE_INJECTOR = /^(?:(?:rev\.)?namespace\.)?sidecar-injector\.istio\.io$/;
+const NAMESPACE_INJECTOR = /^(?:(?:rev\.)?namespace\.|auto\.)?sidecar-injector\.istio\.io$/;
+
+const AUTO_INJECTOR = 'auto.sidecar-injector.istio.io';
+const OBJECT_INJECTOR = 'object.sidecar-injector.istio.io';
+
+/** One selector that matches what both match, `matchLabels` written as `In`. */
+function bothSelectors(
+  a: LabelSelector | null | undefined,
+  b: LabelSelector | null | undefined
+): LabelSelector {
+  const expressions = (selector: LabelSelector | null | undefined) => [
+    ...Object.entries(selector?.matchLabels ?? {}).map(([key, value]) => ({
+      key,
+      operator: 'In',
+      values: [value],
+    })),
+    ...(selector?.matchExpressions ?? []),
+  ];
+  return { matchExpressions: [...expressions(a), ...expressions(b)] };
+}
 
 export interface NamespaceInjector {
   /** The cluster the webhook configuration was read from. */
@@ -139,27 +161,55 @@ export function namespaceInjectors(
   return (configurations ?? []).flatMap(configuration =>
     ((configuration.jsonData?.webhooks ?? []) as any[])
       .filter(webhook => NAMESPACE_INJECTOR.test(webhook?.name ?? ''))
-      .map(webhook => {
-        const service = webhook.clientConfig?.service;
-        return {
-          cluster: configuration.cluster,
-          configuration: configuration.jsonData?.metadata?.name ?? '',
-          webhook: webhook.name,
-          namespaceSelector: webhook.namespaceSelector,
-          ...(webhook.objectSelector ? { objectSelector: webhook.objectSelector } : {}),
-          ...(service?.namespace && service?.name
-            ? {
-                service: {
-                  namespace: service.namespace,
-                  name: service.name,
-                  port: typeof service.port === 'number' ? service.port : 443,
-                },
-              }
-            : {}),
-          ...(webhook.failurePolicy ? { failurePolicy: webhook.failurePolicy } : {}),
-        };
+      .flatMap(webhook => {
+        const injector = injectorOf(configuration, webhook, webhook.namespaceSelector);
+        // A Pod labelled sidecar.istio.io/inject=true skips `auto.`, and in
+        // the namespaces `auto.` selects the `object.` webhook beside it
+        // takes the Pod, so it is read there too, as an injector of those
+        // namespaces alone.
+        const object =
+          webhook.name === AUTO_INJECTOR
+            ? ((configuration.jsonData?.webhooks ?? []) as any[]).find(
+                other => other?.name === OBJECT_INJECTOR
+              )
+            : undefined;
+        return object
+          ? [
+              injector,
+              injectorOf(
+                configuration,
+                object,
+                bothSelectors(webhook.namespaceSelector, object.namespaceSelector)
+              ),
+            ]
+          : [injector];
       })
   );
+}
+
+function injectorOf(
+  configuration: { cluster?: string; jsonData?: any },
+  webhook: any,
+  namespaceSelector: LabelSelector | null | undefined
+): NamespaceInjector {
+  const service = webhook.clientConfig?.service;
+  return {
+    cluster: configuration.cluster,
+    configuration: configuration.jsonData?.metadata?.name ?? '',
+    webhook: webhook.name,
+    namespaceSelector,
+    ...(webhook.objectSelector ? { objectSelector: webhook.objectSelector } : {}),
+    ...(service?.namespace && service?.name
+      ? {
+          service: {
+            namespace: service.namespace,
+            name: service.name,
+            port: typeof service.port === 'number' ? service.port : 443,
+          },
+        }
+      : {}),
+    ...(webhook.failurePolicy ? { failurePolicy: webhook.failurePolicy } : {}),
+  };
 }
 
 interface BackendObject {
@@ -939,7 +989,8 @@ export function calledInjectors(
  * - `not-called`: injectors select the namespace, but no `objectSelector`
  *   matches the Pod, so it starts without a sidecar.
  * Undefined when an injector that works, or is still being checked, is
- * called for it, or when no injector of its cluster selects the namespace
+ * called for it, when a `rev.object.` webhook, which is not read, takes it,
+ * or when no injector of its cluster selects the namespace
  * or the list is loading.
  */
 export type PodInjection = 'rejected' | 'unchecked' | 'uninjected' | 'not-called';
@@ -957,7 +1008,15 @@ export function podInjection(
   if (injectorsUnconfirmed(called)) return 'unchecked';
   if (called.some(injector => injector.serving !== 'stopped')) return undefined;
   if (called.length > 0) return 'uninjected';
-  return selecting.length > 0 ? 'not-called' : undefined;
+  if (selecting.length === 0) return undefined;
+  // In a namespace with neither injection label, a Pod labelled istio.io/rev
+  // and not opted out goes to that revision's `rev.object.` webhook, which is
+  // not read.
+  const own = podLabels ?? {};
+  const unlabelled =
+    namespaceLabels?.[SIDECAR_INJECTION] === undefined && namespaceLabels?.[REVISION] === undefined;
+  if (unlabelled && own[REVISION] !== undefined && own[OPT_OUT_KEY] !== 'false') return undefined;
+  return 'not-called';
 }
 
 /**

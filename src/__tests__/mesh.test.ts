@@ -27,10 +27,12 @@ import {
   istiodDeployment,
   istiodService,
   istiodSlice,
+  namespacesByDefault,
   revisionWebhooks,
   unreadable,
   withBackends,
   withDefaultTag,
+  withNamespacesByDefault,
   withoutDefaultTag,
   withStoppedRevision,
 } from './injectorFixtures';
@@ -1251,6 +1253,84 @@ describe('namespaceMeshState with the injector webhooks', () => {
 });
 
 const pod = (match: string) => pods.find(p => p.metadata.name.includes(match));
+
+// sidecarInjectorWebhook.enableNamespacesByDefault: the auto. webhook injects
+// every namespace without an injection label.
+describe('namespaceMeshState with the auto. webhook of enableNamespacesByDefault', () => {
+  const named = (name: string, labels: Record<string, string> = {}) =>
+    asObj({ metadata: { name, labels: { 'kubernetes.io/metadata.name': name, ...labels } } });
+  const apps = named('apps');
+  const stopped: InjectorState = {
+    loading: false,
+    injectors: withBackends(
+      namespaceInjectors(namespacesByDefault('istiod-1-29').map(jsonData => ({ jsonData }))),
+      [istiodService('1-29')],
+      [istiodDeployment('1-29', 0)],
+      [istiodSlice('1-29')]
+    ),
+  };
+
+  it('reads a namespace without injection labels as sidecar', () => {
+    expect(namespaceMeshState(apps, withNamespacesByDefault)).toEqual({
+      mode: 'sidecar',
+      reason:
+        'no Istio namespace labels; sidecar injector webhook auto.sidecar-injector.istio.io selects namespaces without them (enableNamespacesByDefault)',
+    });
+  });
+
+  // Injection does not read the data plane label, so new pods get a sidecar.
+  it('ignores dataplane-mode=ambient there, as injection does', () => {
+    const state = namespaceMeshState(
+      named('apps', { 'istio.io/dataplane-mode': 'ambient' }),
+      withNamespacesByDefault
+    );
+    expect(state).toMatchObject({ mode: 'sidecar', ambientIgnored: true });
+    expect(state.reason).toContain('istio.io/dataplane-mode=ambient is ignored');
+  });
+
+  it('keeps out what auto. does not select, and waits for the webhooks', () => {
+    const out = { mode: 'out-of-mesh', reason: 'no Istio namespace labels' };
+    expect(namespaceMeshState(named('kube-system'), withNamespacesByDefault)).toEqual(out);
+    expect(namespaceMeshState(apps, withDefaultTag)).toEqual(out);
+    expect(namespaceMeshState(apps, { loading: true, injectors: [] })).toEqual(out);
+    expect(namespaceMeshState(apps, unreadable)).toEqual(out);
+    expect(namespaceMeshState(apps)).toEqual(out);
+    expect(
+      namespaceMeshState(named('apps', { 'istio-injection': 'disabled' }), withNamespacesByDefault)
+    ).toEqual({ mode: 'out-of-mesh', reason: 'namespace labelled istio-injection=disabled' });
+  });
+
+  it('warns when the istiod behind auto. is stopped', () => {
+    const state = namespaceMeshState(apps, stopped);
+    expect(state).toMatchObject({
+      mode: 'sidecar',
+      injectorStopped: ['istio-system/istiod-1-29'],
+    });
+    expect(state.reason).toBe(
+      'no Istio namespace labels; sidecar injector webhook auto.sidecar-injector.istio.io selects namespaces without them (enableNamespacesByDefault), but sidecar injectors that select it call istio-system/istiod-1-29, which is scaled to zero, so new pods matching any of their object selectors (!sidecar.istio.io/inject, !istio.io/rev; sidecar.istio.io/inject in (true), !istio.io/rev) are rejected'
+    );
+  });
+
+  it('says a pod without a sidecar needs a restart', () => {
+    const state = podMeshState(
+      asObj({ metadata: { name: 'app', namespace: 'apps' }, spec: { containers: [] } }),
+      apps,
+      withNamespacesByDefault
+    );
+    expect(state).toEqual({
+      mode: 'out-of-mesh',
+      reason: 'namespace is injected by default but this pod has no sidecar (restart required?)',
+    });
+    const optedIn = asObj({
+      metadata: { name: 'app', namespace: 'apps', labels: { 'sidecar.istio.io/inject': 'true' } },
+      spec: { containers: [] },
+    });
+    // The object. webhook beside auto. takes it and calls the same istiod.
+    expect(podMeshState(optedIn, apps, stopped).reason).toBe(
+      "namespace is injected by default but this pod has no sidecar, and a restarted pod would be rejected while a sidecar injector's istiod is scaled to zero"
+    );
+  });
+});
 
 describe('istioInfraRole', () => {
   it('recognises ztunnel, which runs a container named istio-proxy', () => {

@@ -122,7 +122,8 @@ Optional reads let a view confirm more:
   istio-cni and a custom mesh root namespace outside `istio-system` and `kube-system`.
 - **GatewayClasses:** confirm which Gateways are waypoints and what traffic they take.
 - **MutatingWebhookConfigurations:** confirm that a sidecar injector selects a namespace,
-  and spot an injector whose istiod is stopped.
+  find namespaces injected without a label (`enableNamespacesByDefault`), and spot an
+  injector whose istiod is stopped.
 - **ControlPlaneRevisions** (`mesh.cloud.google.com`): recognise a GKE managed control plane.
 - **Traffic Map:** `get` on `services/proxy` for the Prometheus service it reads, and a
   cluster-wide Service `list` to find one by itself.

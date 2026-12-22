@@ -7,7 +7,7 @@ version: 0.2.1
 digest: readme-1
 name: istio-headlamp-plugin
 displayName: Istio
-createdAt: "2026-12-22T09:36:18Z"
+createdAt: "2026-12-22T09:40:39Z"
 description: >-
   Istio service mesh UI with first-class ambient mode support. Shows every
   resource's spec without opening the editor, surfaces waypoints and namespace
@@ -418,7 +418,7 @@ install: |
   A view that cannot read something says what it could not confirm rather than guessing.
 annotations:
   headlamp/plugin/archive-url: "https://github.com/eottabom/istio-headlamp-plugin/releases/download/v0.2.1/eottabom-istio-headlamp-plugin-0.2.1.tar.gz"
-  headlamp/plugin/archive-checksum: "SHA256:4ff8a2137908c6e45bede190987c3455a7272c37b3016ee49eae5eb40d7462e3"
+  headlamp/plugin/archive-checksum: "SHA256:7228e4e9be44312dc6ad29d5de224433af4e8a2ebee8b2a146ea16091c3d0013"
   # The README's Compatibility section sets this floor.
   headlamp/plugin/version-compat: ">=0.46"
   headlamp/plugin/distro-compat: in-cluster,web,docker-desktop,desktop

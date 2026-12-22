@@ -9,6 +9,20 @@ const baseUrl = process.env.HEADLAMP_BASE_URL;
 // Two clusters in one mesh (MULTICLUSTER=1 dev/dev.sh e2e): the @multicluster tests only,
 // which need them, and no others, which need the sample mesh of one cluster.
 const multicluster = process.env.MULTICLUSTER === '1';
+// Headlamp 0.47 opens a welcome dialog on a browser's first visit, which hides the page
+// behind it from getByRole. Every test is a first visit, so say it was seen.
+const at = (url: string) => ({
+  baseURL: slash(url),
+  storageState: {
+    cookies: [],
+    origins: [
+      {
+        origin: new URL(url).origin,
+        localStorage: [{ name: 'headlamp.welcome.clusterVisited', value: 'true' }],
+      },
+    ],
+  },
+});
 
 export default defineConfig({
   testDir: './tests',
@@ -26,8 +40,8 @@ export default defineConfig({
     trace: 'retain-on-failure',
   },
   projects: [
-    { name: 'root', use: { baseURL: slash(process.env.HEADLAMP_URL ?? 'http://localhost:4466') } },
+    { name: 'root', use: at(process.env.HEADLAMP_URL ?? 'http://localhost:4466') },
     // Headlamp served under -base-url, to catch links that drop the base path.
-    ...(baseUrl ? [{ name: 'base-url', use: { baseURL: slash(baseUrl) } }] : []),
+    ...(baseUrl ? [{ name: 'base-url', use: at(baseUrl) }] : []),
   ],
 });

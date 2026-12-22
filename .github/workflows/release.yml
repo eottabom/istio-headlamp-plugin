@@ -271,6 +271,7 @@ jobs:
       - name: Publish catalogue metadata on main
         if: inputs.source_branch != 'main'
         env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
           VERSION: ${{ inputs.version }}
         run: |
           git fetch origin main
@@ -285,6 +286,7 @@ jobs:
 
       - name: Tag the release commit
         env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
           VERSION: ${{ inputs.version }}
         run: |
           git tag -a "v${VERSION}" -m "v${VERSION}"

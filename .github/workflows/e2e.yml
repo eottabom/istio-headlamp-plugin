@@ -9,13 +9,15 @@ name: 🌐 E2E
 # not include it, and without it a draft turned ready would never be tested.
 #
 # Not run again on pushes to main: the pull request run already tested the
-# change. Release branches do run it on push, since selected fixes may be
-# cherry-picked without a pull request.
+# change. e2e-daily.yml runs this on main once a day instead, in case a new
+# Headlamp release breaks it. Release branches do run it on push, since
+# selected fixes may be cherry-picked without a pull request.
 on:
   push:
     branches: ['release/**']
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -74,6 +76,19 @@ jobs:
           ./dev/kind-istio-ambient.sh
           kubectl -n shop wait --for=condition=Ready pod --all --timeout=180s
           wait "$install"
+
+      # Before the tests, so that the summary names Headlamp even if they time out. The tests
+      # use the image pulled here. Headlamp's `--version` prints "unknown", so the version is
+      # read from its frontend files; if it is not found there, the run goes on.
+      - name: Headlamp version
+        run: |
+          image="$(DEV_DIR=. docker compose -f dev/compose.yaml config --images)"
+          docker pull --quiet "$image"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          version="$(docker run --rm --entrypoint grep "$image" \
+            -rhoE '[{,]VERSION:"[^"]+",GIT_VERSION:' /headlamp/frontend | head -n 1 | cut -d '"' -f 2)"
+          echo "Shard ${{ matrix.shard }}: Headlamp ${version:-of unknown version}, \`$digest\`" |
+            tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: E2E
         run: ./dev/e2e.sh --shard=${{ matrix.shard }}/2

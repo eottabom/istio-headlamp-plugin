@@ -32,7 +32,15 @@ export default defineConfig({
   testIgnore: multicluster ? undefined : '**/multicluster.e2e.ts',
   timeout: 60_000,
   expect: { timeout: 20_000 },
+  // One project's tests side by side too, or each shard of e2e.yml would run its own in a
+  // row. Two at a time: each boots Headlamp, and more make a CI runner miss timeouts.
+  // The two @multicluster tests still run in a row.
+  fullyParallel: !multicluster,
+  workers: 2,
   retries: process.env.CI ? 1 : 0,
+  // A run this broken stops here and prints its errors, instead of waiting for the timeout
+  // of every test until the job is cancelled. A test counts once its retry has failed.
+  maxFailures: process.env.CI ? 5 : 0,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
   use: {
     viewport: { width: 1280, height: 800 },

@@ -1,4 +1,4 @@
-import { expect, Page, test } from '@playwright/test';
+import { expect, Locator, Page, test } from '@playwright/test';
 
 /**
  * Checks against the sample mesh from dev/sample-istio-config.yaml: an ambient
@@ -559,7 +559,8 @@ test('a Service page shows the Istio config that applies to it', async ({ page }
 test('the Service Istio section stays readable in the detail panel', async ({ page }) => {
   await go(page, '/services');
   await page.getByRole('link', { name: 'reviews', exact: true }).first().click();
-  const waypoint = page.getByRole('link', { name: 'shop-waypoint' }).last();
+  // Not the link of the same name in the list behind the panel, which takes two lines.
+  const waypoint = istioSection(page).getByRole('link', { name: 'shop-waypoint' });
   await waypoint.scrollIntoViewIfNeeded();
   await expect(waypoint).toBeVisible();
   const box = await waypoint.boundingBox();
@@ -613,20 +614,93 @@ const withSettings = (page: Page, settings: object) =>
     settings
   );
 
+/**
+ * Opens the Traffic Map, and again until it draws every one of `nodes`. The calls of
+ * dev/sample-traffic.yaml reach Prometheus at different times and the map reads it once,
+ * so name each node the test goes on to use, not one of them, and in `flows` the calls it
+ * counts on between them, as `shop>web`. shop/loadgen calls orders, in shop, before web.
+ */
+const openMap = (
+  page: Page,
+  nodes: Locator[],
+  { flows = [], clusters = CLUSTER }: { flows?: string[]; clusters?: string } = {}
+) =>
+  expect(async () => {
+    await page.goto(`c/${clusters}/istio/traffic-map`);
+    await Promise.all([
+      ...nodes.map(n => expect(n).toBeVisible({ timeout: 15_000 })),
+      // Attached, as a straight line has no width to be visible by.
+      ...flows.map(f =>
+        expect(page.locator(`.react-flow__edge[data-id^="${f}:"]`).first()).toBeAttached({
+          timeout: 15_000,
+        })
+      ),
+    ]);
+  }).toPass({ timeout: 120_000 });
+
+/** Waits until `read` gives the same answer three times in a row, and returns it. */
+const settled = async (read: () => Promise<string>) => {
+  let last: string | undefined;
+  let same = 0;
+  await expect
+    .poll(async () => {
+      const now = await read();
+      same = now === last ? same + 1 : 0;
+      last = now;
+      return same;
+    })
+    .toBeGreaterThanOrEqual(2);
+  return last!;
+};
+
+/**
+ * Waits until the first map's view is still. A node selected moves it, and a click on
+ * another node meanwhile can miss it.
+ */
+const stillView = (page: Page) => {
+  const view = page.locator('.react-flow__viewport').first();
+  return settled(() => view.evaluate(el => (el as HTMLElement).style.transform));
+};
+
+/**
+ * Double-clicks a namespace at the point `ready` gives, once it has opened the map and made
+ * it ready, and expects its workloads. The clicks are 200 ms apart, each on whatever is
+ * there by then, and made from the page: from the test, those of a busy runner come more
+ * than 400 ms apart, which the map does not take as a double-click. A busy page can be that
+ * late too, and only then, with nothing opened, is it all done again.
+ */
+const openByDoubleClick = async (page: Page, ready: () => Promise<{ x: number; y: number }>) => {
+  for (let tries = 0; tries < 3; tries++) {
+    const took = await page.evaluate(async ({ x, y }) => {
+      const click = () =>
+        document
+          .elementFromPoint(x, y)
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x, clientY: y }));
+      const start = Date.now();
+      click();
+      await new Promise(r => setTimeout(r, 200));
+      click();
+      return Date.now() - start;
+    }, await ready());
+    if (took < 400) break;
+    // A namespace opened is in the URL, and kept: opened again, the map would show only it.
+    const opened = page.waitForURL(/[?&]namespace=/, { timeout: 2_000 });
+    if (await opened.then(() => true).catch(() => false)) break;
+  }
+  await expect(
+    page
+      .locator('.react-flow__node-traffic')
+      .filter({ hasText: /^Workload/ })
+      .first()
+  ).toBeVisible();
+};
+
 // dev/traffic-addons.sh installs Istio's Prometheus addon, and dev.sh e2e waits for
-// Istio metrics in it before the tests start. The page is still reloaded until they
+// Istio metrics in it before the tests start. The page is still opened again until they
 // show: a lookup that failed is not kept.
 test("the Traffic Map finds Istio's Prometheus without a setting", async ({ page }) => {
   test.setTimeout(150_000);
-  await go(page, '/istio/traffic-map');
-  await expect(async () => {
-    await page.reload();
-    await expect(
-      page.getByLabel(/istio-system\/prometheus:9090 \(found in the cluster\)/)
-    ).toBeVisible({
-      timeout: 10_000,
-    });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, [page.getByLabel(/istio-system\/prometheus:9090 \(found in the cluster\)/)]);
   await expect(page.getByText('shop', { exact: true }).first()).toBeVisible();
 });
 
@@ -654,19 +728,17 @@ test('the Traffic Map says when the address set is not one', async ({ page }) =>
 // dev/sample-traffic.yaml keeps shop/loadgen calling shop/orders and other peers.
 test('the Traffic Map side panel shows a node, its peers and its last 24 h', async ({ page }) => {
   test.setTimeout(150_000);
-  await go(page, '/istio/traffic-map');
   const node = (name: string) =>
     page.locator('.react-flow__node').filter({ hasText: name }).first();
-  await expect(async () => {
-    await page.reload();
-    await expect(node('shop')).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, [node('shop')], { flows: ['shop>web'] });
 
   await node('shop').click();
   const panel = page.getByRole('complementary', { name: 'shop' });
   await expect(panel.getByRole('heading', { name: 'Out' })).toBeVisible();
   await panel.getByRole('button', { name: 'Show its workloads' }).click();
 
+  await expect(node('loadgen')).toBeVisible();
+  await stillView(page);
   await node('loadgen').click();
   const loadgen = page.getByRole('complementary', { name: 'loadgen' });
   await expect(loadgen.getByRole('link', { name: 'shop/orders' })).toBeVisible();
@@ -688,13 +760,12 @@ test('the Traffic Map side panel shows a node, its peers and its last 24 h', asy
 // mesh, and edge and nomesh call web.
 test('the Traffic Map finds a node, brings out its flows and draws only them', async ({ page }) => {
   test.setTimeout(150_000);
-  await go(page, '/istio/traffic-map');
   const cards = page.locator('.react-flow__node-traffic');
   const node = (name: string) => cards.filter({ hasText: new RegExp(`^Namespace${name}`) });
-  await expect(async () => {
-    await page.reload();
-    await expect(node('web')).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, ['shop', 'web', 'nomesh', 'edge'].map(node), {
+    flows: ['shop>web', 'shop>nomesh', 'nomesh>web', 'edge>web'],
+  });
+  await stillView(page);
   // Faded, a card is drawn see-through.
   const faded = (name: string) =>
     node(name).evaluate(el => Number(getComputedStyle(el).opacity) < 0.9);
@@ -719,6 +790,7 @@ test('the Traffic Map finds a node, brings out its flows and draws only them', a
   await only.click();
   await expect(cards).toHaveCount(3);
   await expect(node('edge')).toHaveCount(0);
+  await stillView(page);
   await node('web').click();
   await expect(node('edge')).toBeVisible();
   await expect(cards).toHaveCount(4);
@@ -755,15 +827,9 @@ test("the Traffic Map opens a namespace on a double-click at a person's pace", a
       await route.fulfill({ response, json: body });
     }
   );
-  await go(page, '/istio/traffic-map');
   const cards = page.locator('.react-flow__node-traffic');
   const spaces = cards.filter({ hasText: /^Namespace/ });
   const ours = spaces.filter({ hasNotText: /^Namespacefar-/ });
-  await expect(async () => {
-    await page.reload();
-    await expect(spaces.filter({ hasText: /^Namespacefar-0-to/ })).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
-  // Measured once the map has been fitted to the page: until then the cards move.
   const where = () =>
     ours.evaluateAll(els =>
       els.map(el => {
@@ -771,34 +837,16 @@ test("the Traffic Map opens a namespace on a double-click at a person's pace", a
         return { x: r.left, y: r.top + r.height / 2 };
       })
     );
-  let last = '';
-  await expect
-    .poll(async () => {
-      const now = JSON.stringify(await where());
-      const still = now === last;
-      last = now;
-      return still;
-    })
-    .toBe(true);
-  // At the left edge of the leftmost namespace of the cluster, which has workloads to
-  // open: the first click opens the side panel over the right of the map.
-  const at = (await where()).sort((a, b) => a.x - b.x)[0];
-  expect(at.x).toBeLessThan(600);
-  // Clicked from the page, whatever is under the point each time: from the test, the
-  // two clicks of a busy runner come more than 400 ms apart.
-  await page.evaluate(
-    async ({ x, y }) => {
-      const click = () =>
-        document
-          .elementFromPoint(x, y)
-          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x, clientY: y }));
-      click();
-      await new Promise(r => setTimeout(r, 200));
-      click();
-    },
-    { x: at.x + 12, y: at.y }
-  );
-  await expect(cards.filter({ hasText: /^Workload/ }).first()).toBeVisible();
+  await openByDoubleClick(page, async () => {
+    await openMap(page, [spaces.filter({ hasText: /^Namespacefar-0-to/ })]);
+    // Measured once the map has been fitted to the page: until then the cards move.
+    await settled(async () => JSON.stringify(await where()));
+    // At the left edge of the leftmost namespace of the cluster, which has workloads to
+    // open: the first click opens the side panel over the right of the map.
+    const at = (await where()).sort((a, b) => a.x - b.x)[0];
+    expect(at.x).toBeLessThan(600);
+    return { x: at.x + 12, y: at.y };
+  });
 });
 
 // Its Prometheus answers are edited so that shop/loadgen calls a hundred workloads of
@@ -822,13 +870,9 @@ test('the Traffic Map fits a selection with a hundred peers in view', async ({ p
       await route.fulfill({ response, json: body });
     }
   );
-  await go(page, '/istio/traffic-map');
   const node = (name: string) =>
     page.locator('.react-flow__node').filter({ hasText: name }).first();
-  await expect(async () => {
-    await page.reload();
-    await expect(node('shop')).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, [node('shop')], { flows: ['shop>web'] });
   await node('shop').click();
   await page
     .getByRole('complementary', { name: 'shop' })
@@ -882,34 +926,17 @@ test('the Traffic Map fits a selection with a hundred peers in view', async ({ p
 // The namespaces of dev/sample-traffic.yaml, as in the tests above.
 test('the Traffic Map keeps the view where it is on a click', async ({ page }) => {
   test.setTimeout(150_000);
-  await go(page, '/istio/traffic-map');
   const cards = page.locator('.react-flow__node-traffic');
   const node = (name: string) => cards.filter({ hasText: new RegExp(`^Namespace${name}`) });
-  await expect(async () => {
-    await page.reload();
-    await expect(node('nomesh')).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, ['shop', 'web', 'nomesh', 'edge'].map(node), {
+    flows: ['shop>web', 'shop>nomesh', 'nomesh>web', 'edge>web'],
+  });
   const view = page.locator('.react-flow__viewport');
   const at = () => view.evaluate(el => (el as HTMLElement).style.transform);
-  let last = '';
-  await expect
-    .poll(async () => {
-      const now = await at();
-      const still = now === last;
-      last = now;
-      return still;
-    })
-    .toBe(true);
+  let last = await settled(at);
   await page.getByRole('button', { name: 'Zoom in' }).click();
   await expect.poll(at).not.toBe(last);
-  await expect
-    .poll(async () => {
-      const now = await at();
-      const still = now === last;
-      last = now;
-      return still;
-    })
-    .toBe(true);
+  last = await settled(at);
 
   // Dragged under where the side panel opens.
   const canvas = (await page.locator('.react-flow').boundingBox())!;
@@ -929,38 +956,33 @@ test('the Traffic Map keeps the view where it is on a click', async ({ page }) =
     steps: 10,
   });
   await page.mouse.up();
-  await expect
-    .poll(async () => {
-      const now = await at();
-      const still = now === last;
-      last = now;
-      return still;
-    })
-    .toBe(true);
+  last = await settled(at);
 
   // Clicked, a node is not fitted to: the view moves no further than it takes to bring
   // the node clear of the side panel, at the zoom it has all the way.
   const zoom = () => view.evaluate(el => new DOMMatrix(getComputedStyle(el).transform).a);
   const zoomed = await zoom();
-  const zooms = page.evaluate(
-    () =>
-      new Promise<number[]>(resolve => {
-        const seen: number[] = [];
-        const el = document.querySelector('.react-flow__viewport')!;
-        const end = performance.now() + 1500;
-        const tick = () => {
-          seen.push(new DOMMatrix(getComputedStyle(el).transform).a);
-          if (performance.now() < end) requestAnimationFrame(tick);
-          else resolve(seen);
-        };
-        requestAnimationFrame(tick);
-      })
-  );
+  // Watched from before the click until the view is still again, however long it takes.
+  const zooms = await page.evaluateHandle(() => {
+    const el = document.querySelector('.react-flow__viewport')!;
+    const watch = { seen: [] as number[], on: true };
+    const tick = () => {
+      watch.seen.push(new DOMMatrix(getComputedStyle(el).transform).a);
+      if (watch.on) requestAnimationFrame(tick);
+    };
+    tick();
+    return watch;
+  });
   await node('nomesh').click();
   const panel = page.getByRole('complementary', { name: 'nomesh' });
   await expect(panel).toBeVisible();
-  for (const z of await zooms) expect(z).toBeCloseTo(zoomed, 6);
   await expect.poll(at).not.toBe(last);
+  last = await settled(at);
+  const seen = await zooms.evaluate(watch => {
+    watch.on = false;
+    return watch.seen;
+  });
+  for (const z of seen) expect(z).toBeCloseTo(zoomed, 6);
   // The panel's own box spans the window; what it draws starts at its children.
   const covered = Math.min(
     ...(
@@ -971,29 +993,26 @@ test('the Traffic Map keeps the view where it is on a click', async ({ page }) =
   );
   const clicked = (await node('nomesh').boundingBox())!;
   expect(clicked.x + clicked.width).toBeLessThanOrEqual(covered);
-  last = await at();
 
   // A rate window changed keeps the selection, its panel and the view while the new
   // rates load.
   const updated = page.getByText(/^Updated /);
   const read = await updated.textContent();
-  const kept = page.evaluate(
-    () =>
-      new Promise<boolean>(resolve => {
-        const panels = () => document.querySelectorAll('[role="complementary"]').length;
-        const open = panels();
-        const gone = () => panels() < open;
-        const watch = new MutationObserver(() => gone() && resolve(false));
-        watch.observe(document.body, { childList: true, subtree: true });
-        setTimeout(() => resolve(true), 4000);
-      })
-  );
+  const closed = await page.evaluateHandle(() => {
+    const panels = () => document.querySelectorAll('[role="complementary"]').length;
+    const open = panels();
+    const watch = { seen: false };
+    new MutationObserver(() => {
+      if (panels() < open) watch.seen = true;
+    }).observe(document.body, { childList: true, subtree: true });
+    return watch;
+  });
   await page.getByRole('button', { name: 'Last 5m' }).click();
   await page.getByRole('menuitem', { name: 'Last 1h' }).click();
   await expect(updated).not.toHaveText(read!);
-  expect(await kept).toBe(true);
   await expect(panel).toBeVisible();
-  expect(await at()).toBe(last);
+  expect(await settled(at)).toBe(last);
+  expect(await closed.evaluate(watch => watch.seen)).toBe(false);
 });
 
 // With Selection only, the first click draws the node's peers alone: not before a
@@ -1002,42 +1021,20 @@ test('the Traffic Map opens a namespace on a double-click with Selection only', 
   page,
 }) => {
   test.setTimeout(150_000);
-  await go(page, '/istio/traffic-map');
   const cards = page.locator('.react-flow__node-traffic');
   const node = (name: string) => cards.filter({ hasText: new RegExp(`^Namespace${name}`) });
-  await expect(async () => {
-    await page.reload();
-    await expect(node('nomesh')).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
-  await page.getByRole('button', { name: 'Selection only' }).click();
-  await node('edge').click();
-  await expect(node('shop')).toHaveCount(0);
-  await expect
-    .poll(() => node('web').evaluate(el => el.getBoundingClientRect().left))
-    .toBeGreaterThan(0);
-  let last = '';
-  await expect
-    .poll(async () => {
-      const now = JSON.stringify(await node('web').boundingBox());
-      const still = now === last;
-      last = now;
-      return still;
-    })
-    .toBe(true);
-  const b = (await node('web').boundingBox())!;
-  await page.evaluate(
-    async ({ x, y }) => {
-      const click = () =>
-        document
-          .elementFromPoint(x, y)
-          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x, clientY: y }));
-      click();
-      await new Promise(r => setTimeout(r, 200));
-      click();
-    },
-    { x: b.x + 12, y: b.y + b.height / 2 }
-  );
-  await expect(cards.filter({ hasText: /^Workload/ }).first()).toBeVisible();
+  await openByDoubleClick(page, async () => {
+    await openMap(page, ['shop', 'web', 'edge'].map(node), { flows: ['edge>web'] });
+    await page.getByRole('button', { name: 'Selection only' }).click();
+    await node('edge').click();
+    await expect(node('shop')).toHaveCount(0);
+    await expect
+      .poll(() => node('web').evaluate(el => el.getBoundingClientRect().left))
+      .toBeGreaterThan(0);
+    await settled(async () => JSON.stringify(await node('web').boundingBox()));
+    const b = (await node('web').boundingBox())!;
+    return { x: b.x + 12, y: b.y + b.height / 2 };
+  });
 });
 
 // Its Prometheus answers are edited so that shop calls twelve more namespaces: more
@@ -1064,13 +1061,9 @@ test('the Traffic Map finds a node held by a fold node and draws it', async ({ p
       await route.fulfill({ response, json: body });
     }
   );
-  await go(page, '/istio/traffic-map');
   const cards = page.locator('.react-flow__node-traffic');
   const node = (name: string) => cards.filter({ hasText: new RegExp(`^Namespace${name}`) });
-  await expect(async () => {
-    await page.reload();
-    await expect(cards.filter({ hasText: /Folded/ }).first()).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, [cards.filter({ hasText: /Folded/ }).first()]);
   await expect(node('called-3')).toHaveCount(0);
 
   const option = page.getByRole('option', { name: /^called-3/ });
@@ -1107,28 +1100,14 @@ test('the Traffic Map fits a node picked from Find with Selection only', async (
       await route.fulfill({ response, json: body });
     }
   );
-  await go(page, '/istio/traffic-map');
   const cards = page.locator('.react-flow__node-traffic');
   const node = (name: string) => cards.filter({ hasText: new RegExp(`^Namespace${name}`) });
-  await expect(async () => {
-    await page.reload();
-    await expect(node('iso-a')).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, [node('iso-a'), node('shop')]);
   await page.getByRole('button', { name: 'Selection only' }).click();
   await node('iso-a').click();
   await expect(page.getByRole('complementary', { name: 'iso-a' })).toBeVisible();
   await expect(node('shop')).toHaveCount(0);
-  const view = page.locator('.react-flow__viewport');
-  const at = () => view.evaluate(el => (el as HTMLElement).style.transform);
-  let last = '';
-  await expect
-    .poll(async () => {
-      const now = await at();
-      const still = now === last;
-      last = now;
-      return still;
-    })
-    .toBe(true);
+  await stillView(page);
 
   // Dragged away until iso-b is off the canvas.
   const canvas = (await page.locator('.react-flow').boundingBox())!;
@@ -1173,13 +1152,9 @@ test('the Traffic Map draws a peer of another cluster apart, without its links',
       await route.fulfill({ response, json: body });
     }
   );
-  await go(page, '/istio/traffic-map');
   const node = (name: string) =>
     page.locator('.react-flow__node').filter({ hasText: name }).first();
-  await expect(async () => {
-    await page.reload();
-    await expect(node('Other cluster')).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, [node('Other cluster'), node('web')]);
   await expect(node('Other cluster')).toContainText('east');
 
   await node('Other cluster').click();
@@ -1187,6 +1162,7 @@ test('the Traffic Map draws a peer of another cluster apart, without its links',
   await expect(remote.getByText('Workloads of another cluster of the mesh')).toBeVisible();
 
   // Its peers name it without a link: a workload here of the same name is another one.
+  await stillView(page);
   await node('web').click();
   const web = page.getByRole('complementary', { name: 'web' });
   await expect(web.getByText('Cluster east', { exact: true })).toBeVisible();
@@ -1220,15 +1196,12 @@ test('the Traffic Map leads a remote node to the map of its cluster', async ({ p
       await route.fulfill({ response, json: body });
     }
   );
-  await page.goto(`c/${CLUSTER}+${other}/istio/traffic-map`);
   const maps = page.locator('.istio-traffic-map');
   const remote = maps.first().locator('.react-flow__node').filter({ hasText: 'Other cluster' });
-  await expect(async () => {
-    await page.reload();
-    await expect(remote).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, [remote], { clusters: `${CLUSTER}+${other}` });
 
   // Its peers name it with a link to that map. A click on the map closes the panel.
+  await stillView(page);
   await maps.first().locator('.react-flow__node').filter({ hasText: 'web' }).first().click();
   const web = page.getByRole('complementary', { name: 'web' });
   await expect(web.getByRole('button', { name: 'Cluster east', exact: true })).toBeVisible();
@@ -1276,13 +1249,9 @@ test('the Traffic Map draws one map per selected cluster, from its own Prometheu
   page.on('request', r => {
     if (decodeURIComponent(r.url()).includes('group by (source_cluster)')) idReads++;
   });
-  await page.goto(`c/${CLUSTER}+${other}/istio/traffic-map`);
   const map = page.locator('.istio-traffic-map');
   const shop = map.locator('.react-flow__node').filter({ hasText: 'shop' }).first();
-  await expect(async () => {
-    await page.reload();
-    await expect(shop).toBeVisible({ timeout: 10_000 });
-  }).toPass({ timeout: 120_000 });
+  await openMap(page, [shop], { clusters: `${CLUSTER}+${other}` });
   expect(idReads).toBe(0);
   await expect(page.getByRole('heading', { name: CLUSTER, exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: other, exact: true })).toBeVisible();

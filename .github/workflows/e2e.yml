@@ -4,7 +4,7 @@ name: 🌐 E2E
 #
 # A cluster and a mesh come up first, which costs a few minutes over CI, but
 # not enough to leave a pull request unverified until after it merges. Draft
-# pull requests are skipped, so work in progress does not stand a cluster up on
+# pull requests are not tested, so work in progress does not stand a cluster up on
 # every push; `ready_for_review` is listed because the default event types do
 # not include it, and without it a draft turned ready would never be tested.
 #
@@ -26,11 +26,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  e2e:
-    name: browser tests
+  # Half of the tests each, on a cluster of its own: more tests at once on one runner
+  # miss their timeouts. A shard that fails leaves the other to print its errors too.
+  shard:
+    name: browser tests, shard ${{ matrix.shard }}
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       ISTIO_VERSION: 1.30.1
     steps:
@@ -44,8 +50,6 @@ jobs:
             package-lock.json
             e2e/package-lock.json
 
-      - run: npm ci
-
       - uses: helm/kind-action@v1
         with:
           install_only: true
@@ -55,26 +59,47 @@ jobs:
           curl -fsSL https://istio.io/downloadIstio | ISTIO_VERSION="$ISTIO_VERSION" sh -
           echo "$PWD/istio-${ISTIO_VERSION}/bin" >>"$GITHUB_PATH"
 
-      - name: Cluster with Istio ambient
-        run: ./dev/kind-istio-ambient.sh
-
-      - name: Wait for sample workloads
-        run: kubectl -n shop wait --for=condition=Ready pod --all --timeout=180s
-
-      - name: Install Playwright browser
-        working-directory: e2e
+      # The installs run while the cluster starts, as neither needs the other. Their
+      # output comes after the cluster's, not mixed into it.
+      - name: Cluster with Istio ambient, dependencies and browser
         run: |
-          npm ci
-          npx playwright install --with-deps chromium
+          (
+            npm ci
+            cd e2e
+            npm ci
+            npx playwright install --with-deps chromium
+          ) >"$RUNNER_TEMP/install.log" 2>&1 &
+          install=$!
+          trap 'cat "$RUNNER_TEMP/install.log"' EXIT
+          ./dev/kind-istio-ambient.sh
+          kubectl -n shop wait --for=condition=Ready pod --all --timeout=180s
+          wait "$install"
 
       - name: E2E
-        run: ./dev/e2e.sh
+        run: ./dev/e2e.sh --shard=${{ matrix.shard }}/2
 
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.shard }}
           path: |
             e2e/playwright-report
             e2e/test-results
           retention-days: 7
+
+  # The check main requires. GitHub counts a required check that was skipped as passed, so
+  # this always runs, and fails unless every shard passed. It fails on drafts too: made
+  # ready, one could otherwise be merged before its shards end.
+  e2e:
+    name: browser tests
+    needs: shard
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every shard passed
+        env:
+          RESULT: ${{ needs.shard.result }}
+        run: |
+          echo "shards: $RESULT"
+          [ "$RESULT" = success ]

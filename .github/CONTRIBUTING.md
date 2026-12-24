@@ -90,8 +90,12 @@ python3 scripts/capture-fixtures.py --context kind-istio-dev   # refresh fixture
 
 `e2e/` holds Playwright tests that load the built plugin into a real Headlamp and check the
 pages against the sample mesh. The **E2E** workflow runs them on every pull request that is
-ready for review; it does not run again on `main`, since a pull request merges only once it
-has passed on a branch up to date with `main`.
+ready for review; it does not run again when one merges, since a pull request merges only
+once it has passed on a branch up to date with `main`. The tests use Headlamp's `latest`
+image, so **E2E daily** runs them on `main` once a day, or by hand from the Actions tab, to
+find a Headlamp release that breaks them. If it fails, compare the Headlamp version in the
+run summary with that of the last run that passed. To test the same image locally, put
+`HEADLAMP_IMAGE=<image@sha256:...>` from the summary in front of `./dev/dev.sh e2e`.
 
 ### Layout
 

@@ -1,0 +1,21 @@
+name: 🌐 E2E daily
+
+# Runs e2e.yml on main once a day. The tests use Headlamp's `latest` image, so a new
+# Headlamp release can break them with no change here. A failure on main tells that apart
+# from a fault in a pull request, and usually comes before one runs into it.
+on:
+  schedule:
+    # 07:17 KST. Off the hour, when GitHub is less likely to delay or drop a run.
+    - cron: '17 22 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# No concurrency group: e2e.yml's applies when it is called, and repeating it here would
+# make the run cancel itself. An E2E run started by hand on main shares that group, so the
+# later of the two cancels the other.
+jobs:
+  e2e:
+    name: latest Headlamp
+    uses: ./.github/workflows/e2e.yml
